@@ -1,0 +1,11 @@
+{
+  "name": "link-checker",
+  "private": true,
+  "scripts": {
+    "dev": "npx -y firebase-tools@latest emulators:start --only hosting,functions",
+    "start": "npm run dev",
+    "deploy": "npx -y firebase-tools@latest deploy --only functions,hosting",
+    "deploy:hosting": "npx -y firebase-tools@latest deploy --only hosting",
+    "deploy:functions": "npx -y firebase-tools@latest deploy --only functions"
+  }
+}

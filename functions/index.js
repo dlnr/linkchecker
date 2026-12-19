@@ -4,6 +4,34 @@ import { onRequest } from "firebase-functions/v2/https";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
+const MAX_REDIRECTS = 6;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+const ALLOWED_ORIGINS = new Set([
+  "https://link-checker-pwa-nr.web.app",
+  "https://link-checker-pwa-nr.firebaseapp.com",
+]);
+
+function isAllowedCaller(req) {
+  if (process.env.FUNCTIONS_EMULATOR === "true") return true;
+
+  const secFetchSite = (req.get("sec-fetch-site") || "").toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin") return false;
+
+  const origin = req.get("origin");
+  if (origin) return ALLOWED_ORIGINS.has(origin);
+
+  const referer = req.get("referer");
+  if (referer) {
+    try {
+      return ALLOWED_ORIGINS.has(new URL(referer).origin);
+    } catch {
+      return false;
+    }
+  }
+
+  return secFetchSite === "same-origin";
+}
 
 function isBlockedIpv4(ip) {
   const parts = ip.split(".").map(Number);
@@ -79,6 +107,48 @@ async function assertPublicTarget(rawUrl) {
   }
 }
 
+async function fetchWithSafeRedirects(initialUrl) {
+  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const response = await fetch(currentUrl.href, {
+      method: "GET",
+      redirect: "manual",
+      signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; LinkChecker/1.0)",
+        Accept: "text/html,application/xhtml+xml,text/css,*/*;q=0.8",
+      },
+    });
+
+    if (!REDIRECT_STATUSES.has(response.status)) {
+      return { response, finalUrl: currentUrl.href };
+    }
+
+    const location = response.headers.get("location");
+    response.body?.cancel?.().catch(() => {});
+    if (!location || hop === MAX_REDIRECTS) {
+      return { response, finalUrl: currentUrl.href };
+    }
+
+    let resolved;
+    try {
+      resolved = new URL(location, currentUrl).href;
+    } catch {
+      return { blocked: true };
+    }
+
+    const safeNext = await assertPublicTarget(resolved);
+    if (!safeNext) {
+      return { blocked: true };
+    }
+    currentUrl = safeNext;
+  }
+
+  return { blocked: true };
+}
+
 async function readLimitedBody(response, limitBytes) {
   if (!response.body) return Buffer.alloc(0);
   const reader = response.body.getReader();
@@ -104,10 +174,10 @@ async function readLimitedBody(response, limitBytes) {
 
 export const proxy = onRequest(
   {
-    region: "europe-west1",
+    region: "europe-west4",
     memory: "256MiB",
     timeoutSeconds: 20,
-    maxInstances: 10,
+    maxInstances: 3,
     invoker: "public",
   },
   async (req, res) => {
@@ -115,6 +185,11 @@ export const proxy = onRequest(
 
     if (req.method !== "GET") {
       res.status(405).send("Method Not Allowed");
+      return;
+    }
+
+    if (!isAllowedCaller(req)) {
+      res.status(403).send("Forbidden");
       return;
     }
 
@@ -126,17 +201,13 @@ export const proxy = onRequest(
     }
 
     try {
-      const upstream = await fetch(safeUrl.href, {
-        method: "GET",
-        redirect: "follow",
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; LinkChecker/1.0)",
-          Accept: "text/html,application/xhtml+xml,text/css,*/*;q=0.8",
-        },
-      });
+      const result = await fetchWithSafeRedirects(safeUrl);
+      if (result.blocked) {
+        res.status(400).send("Blocked redirect target");
+        return;
+      }
 
-      const finalUrl = upstream.url || safeUrl.href;
+      const { response: upstream, finalUrl } = result;
       const contentType = upstream.headers.get("content-type") || "application/octet-stream";
       const isParseableText = /text\/html|application\/xhtml\+xml|text\/css/i.test(contentType);
 

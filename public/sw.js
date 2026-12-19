@@ -1,4 +1,4 @@
-const CACHE_NAME = "link-checker-v3";
+const CACHE_NAME = "link-checker-v4";
 const APP_SHELL = [
   "./",
   "./index.html",

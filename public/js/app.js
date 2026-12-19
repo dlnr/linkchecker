@@ -1,15 +1,29 @@
 const STORAGE_KEY = "link-checker:settings";
+const RECENT_KEY = "link-checker:recent";
+const MAX_RECENT = 8;
+
 const DEFAULT_SETTINGS = Object.freeze({
   proxy: "",
   maxUrls: 150,
   maxDepth: 4,
+  timeoutMs: 12_000,
+  concurrency: 4,
 });
 
 const IGNORED_PROTOCOLS = new Set(["mailto:", "tel:", "javascript:", "data:", "blob:", "about:"]);
-const CONCURRENCY = 4;
-const REQUEST_TIMEOUT_MS = 12_000;
+
+// --- Conditional Polyfills (modern-web-guidance) ----------------------------
+
+if (!("commandForElement" in HTMLButtonElement.prototype)) {
+  import("https://esm.run/invokers-polyfill").catch(() => {});
+}
 
 // --- Settings ---------------------------------------------------------------
+
+function clampInt(val, min, max, fallback) {
+  const n = Number.parseInt(val, 10);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
 
 function loadSettings() {
   try {
@@ -20,6 +34,8 @@ function loadSettings() {
       proxy: typeof parsed.proxy === "string" ? parsed.proxy.trim() : "",
       maxUrls: clampInt(parsed.maxUrls, 10, 500, DEFAULT_SETTINGS.maxUrls),
       maxDepth: clampInt(parsed.maxDepth, 1, 8, DEFAULT_SETTINGS.maxDepth),
+      timeoutMs: clampInt(parsed.timeoutMs, 1000, 30_000, DEFAULT_SETTINGS.timeoutMs),
+      concurrency: clampInt(parsed.concurrency, 1, 12, DEFAULT_SETTINGS.concurrency),
     };
   } catch {
     return { ...DEFAULT_SETTINGS };
@@ -34,14 +50,9 @@ function saveSettings(next) {
   }
 }
 
-function clampInt(val, min, max, fallback) {
-  const n = Number.parseInt(val, 10);
-  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
-}
-
 let settings = loadSettings();
 
-// --- HTML & URL helpers -----------------------------------------------------
+// --- HTML, URL & Formatting Helpers -----------------------------------------
 
 function escapeHtml(str) {
   return String(str)
@@ -68,6 +79,16 @@ function normalizeUrl(raw, base) {
   }
 }
 
+function displayHostPath(url) {
+  try {
+    const u = new URL(url);
+    const path = u.pathname === "/" ? "" : u.pathname.replace(/\/$/, "");
+    return `${u.host}${path}${u.search}`;
+  } catch {
+    return url;
+  }
+}
+
 function formatSingleSource(sourceUrl, seedOrigin) {
   try {
     const u = new URL(sourceUrl);
@@ -77,12 +98,22 @@ function formatSingleSource(sourceUrl, seedOrigin) {
   }
 }
 
-function renderSourceCell(sources, seedOrigin) {
-  if (!sources.length) return "Seed";
-  const primary = sources[0];
-  const label = formatSingleSource(primary, seedOrigin);
-  const extra = sources.length > 1 ? ` <span>(+${sources.length - 1})</span>` : "";
-  return `<a href="${escapeHtml(primary)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>${extra}`;
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "0.0s";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatRelativeTime(ts) {
+  if (!ts) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 45) return "Just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
 }
 
 function inferTypeFromContentType(contentType, fallback) {
@@ -113,12 +144,12 @@ function extractCssUrls(cssText, baseUrl) {
   const urlRe = /url\(\s*(['"]?)([^)'"\s]+)\1\s*\)/gi;
   for (const match of cssText.matchAll(urlRe)) {
     const resolved = normalizeUrl(match[2], baseUrl);
-    if (resolved) found.push({ url: resolved, type: "Asset" });
+    if (resolved) found.push({ url: resolved, type: "Asset", context: "CSS url()" });
   }
   const importRe = /@import\s+(?:url\(\s*)?['"]([^'"]+)['"]\s*\)?/gi;
   for (const match of cssText.matchAll(importRe)) {
     const resolved = normalizeUrl(match[1], baseUrl);
-    if (resolved) found.push({ url: resolved, type: "CSS" });
+    if (resolved) found.push({ url: resolved, type: "CSS", context: "CSS @import" });
   }
   return found;
 }
@@ -129,13 +160,17 @@ function extractHtmlReferences(htmlText, pageUrl) {
   const baseUrl = normalizeUrl(baseEl?.getAttribute("href"), pageUrl) || pageUrl;
   const refs = [];
 
-  const push = (raw, type) => {
+  const push = (raw, type, context = "") => {
     const resolved = normalizeUrl(raw, baseUrl);
-    if (resolved) refs.push({ url: resolved, type });
+    if (resolved) refs.push({ url: resolved, type, context });
   };
 
   for (const el of doc.querySelectorAll("a[href], area[href]")) {
-    push(el.getAttribute("href"), "Link");
+    const text = (el.textContent || el.getAttribute("aria-label") || el.getAttribute("title") || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 48);
+    push(el.getAttribute("href"), "Link", text ? `"${text}"` : "<a href>");
   }
 
   for (const el of doc.querySelectorAll("link[href]")) {
@@ -146,35 +181,38 @@ function extractHtmlReferences(htmlText, pageUrl) {
     if (tokens.includes("stylesheet")) type = "CSS";
     else if (rel.includes("icon")) type = "Icon";
     else if (tokens.includes("manifest")) type = "Manifest";
-    else if (tokens.includes("preload") || tokens.includes("prefetch") || tokens.includes("modulepreload")) type = "Asset";
-    push(el.getAttribute("href"), type);
+    else if (tokens.includes("preload") || tokens.includes("prefetch") || tokens.includes("modulepreload")) {
+      type = "Asset";
+    }
+    push(el.getAttribute("href"), type, `<link rel="${rel || "href"}">`);
   }
 
   for (const el of doc.querySelectorAll("script[src]")) {
-    push(el.getAttribute("src"), "Script");
+    push(el.getAttribute("src"), "Script", "<script src>");
   }
 
   for (const el of doc.querySelectorAll("img[src], img[srcset], source[src], source[srcset]")) {
     const fallbackType = el.tagName === "IMG" ? "Image" : "Media";
-    if (el.hasAttribute("src")) push(el.getAttribute("src"), fallbackType);
+    const ctx = el.tagName === "IMG" ? "<img src>" : "<source>";
+    if (el.hasAttribute("src")) push(el.getAttribute("src"), fallbackType, ctx);
     if (el.hasAttribute("srcset")) {
       for (const candidate of parseSrcset(el.getAttribute("srcset"))) {
-        push(candidate, fallbackType);
+        push(candidate, fallbackType, ctx);
       }
     }
   }
 
   for (const el of doc.querySelectorAll("video[src], video[poster], audio[src]")) {
-    if (el.hasAttribute("src")) push(el.getAttribute("src"), "Media");
-    if (el.hasAttribute("poster")) push(el.getAttribute("poster"), "Image");
+    if (el.hasAttribute("src")) push(el.getAttribute("src"), "Media", `<${el.tagName.toLowerCase()} src>`);
+    if (el.hasAttribute("poster")) push(el.getAttribute("poster"), "Image", "<video poster>");
   }
 
   for (const el of doc.querySelectorAll("iframe[src], embed[src], object[data]")) {
-    push(el.getAttribute("src") || el.getAttribute("data"), "Embed");
+    push(el.getAttribute("src") || el.getAttribute("data"), "Embed", `<${el.tagName.toLowerCase()}>`);
   }
 
   for (const el of doc.querySelectorAll("form[action]")) {
-    push(el.getAttribute("action"), "Form");
+    push(el.getAttribute("action"), "Form", "<form action>");
   }
 
   for (const styleEl of doc.querySelectorAll("style")) {
@@ -214,6 +252,81 @@ function createTimedSignal(parentSignal, ms) {
   };
 }
 
+// --- Recent Audits Persistence ----------------------------------------------
+
+function loadRecentAudits() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    if (!Array.isArray(parsed)) return [];
+    const normalized = [];
+    for (const item of parsed) {
+      if (typeof item === "string" && normalizeUrl(item)) {
+        normalized.push({
+          url: item,
+          timestamp: Date.now(),
+          total: null,
+          broken: 0,
+          redirects: 0,
+          durationMs: null,
+          badgeText: "Saved",
+          badgeCategory: "ok",
+        });
+      } else if (item && typeof item.url === "string" && normalizeUrl(item.url)) {
+        normalized.push(item);
+      }
+    }
+    return normalized.slice(0, MAX_RECENT);
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentAudits(list) {
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, MAX_RECENT)));
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+function upsertRecentAudit(entry) {
+  const list = loadRecentAudits().filter((item) => item.url !== entry.url);
+  list.unshift(entry);
+  saveRecentAudits(list);
+}
+
+function removeRecentAudit(url) {
+  saveRecentAudits(loadRecentAudits().filter((item) => item.url !== url));
+}
+
+function summarizeAuditForHistory(session) {
+  const counts = session.counts();
+  const durationMs = session.elapsedMs;
+  let badgeText = "200 OK";
+  let badgeCategory = "ok";
+  if (counts.error > 0) {
+    badgeText = `${counts.error} Broken`;
+    badgeCategory = "error";
+  } else if (counts.redirect > 0) {
+    badgeText = `${counts.redirect} Redirect${counts.redirect === 1 ? "" : "s"}`;
+    badgeCategory = "redirect";
+  } else if (counts.cors > 0 && counts.ok === 0) {
+    badgeText = "CORS";
+    badgeCategory = "cors";
+  }
+
+  return {
+    url: session.seedUrl,
+    timestamp: Date.now(),
+    total: counts.all,
+    broken: counts.error,
+    redirects: counts.redirect,
+    durationMs,
+    badgeText,
+    badgeCategory,
+  };
+}
+
 // --- Crawler Session --------------------------------------------------------
 
 class CrawlSession {
@@ -222,12 +335,14 @@ class CrawlSession {
     this.seedOrigin = new URL(seedUrl).origin;
     this.config = { ...config };
     this.controller = new AbortController();
+    this.startedAt = performance.now();
+    this.finishedAt = null;
 
     this.running = true;
     this.nextId = 1;
     this.queue = [];
     this.activeWorkers = 0;
-    this.discovered = new Map(); // normalizedUrl -> { record, sources: string[] }
+    this.discovered = new Map();
     this.results = [];
     this.emitted = [];
     this.pendingEmit = [];
@@ -236,14 +351,15 @@ class CrawlSession {
     this.sameOriginProxyChecked = false;
 
     this.filter = "all";
+    this.searchQuery = "";
     this.sortBy = null;
     this.sortDir = "asc";
 
-    this.enqueue(seedUrl, "Page", 0, null);
+    this.enqueue(seedUrl, "Page", 0, null, "Seed URL");
     this.pump();
   }
 
-  enqueue(url, type, depth, sourceUrl) {
+  enqueue(url, type, depth, sourceUrl, context = "") {
     const existing = this.discovered.get(url);
     if (existing) {
       if (sourceUrl && !existing.sources.includes(sourceUrl)) {
@@ -251,12 +367,18 @@ class CrawlSession {
       }
       return false;
     }
+
+    const itemOrigin = new URL(url).origin;
+    const isInternal = itemOrigin === this.seedOrigin;
+
     if (this.discovered.size >= this.config.maxUrls) return false;
 
     const entry = {
       url,
       type,
       depth,
+      isInternal,
+      context,
       sources: sourceUrl ? [sourceUrl] : [],
       record: null,
     };
@@ -269,8 +391,13 @@ class CrawlSession {
     return this.running || this.pendingEmit.length > 0;
   }
 
+  get elapsedMs() {
+    return Math.max(1, Math.round((this.finishedAt ?? performance.now()) - this.startedAt));
+  }
+
   stop() {
     this.running = false;
+    if (!this.finishedAt) this.finishedAt = performance.now();
     this.queue.length = 0;
     this.pendingEmit.length = 0;
     this.controller.abort();
@@ -285,7 +412,7 @@ class CrawlSession {
   }
 
   async nextBatch(maxItems = 2) {
-    while (this.pendingEmit.length === 0 && (this.running && (this.queue.length > 0 || this.activeWorkers > 0))) {
+    while (this.pendingEmit.length === 0 && this.running && (this.queue.length > 0 || this.activeWorkers > 0)) {
       await new Promise((resolve) => this.waiters.push(resolve));
     }
     const batch = this.pendingEmit.splice(0, maxItems);
@@ -293,12 +420,16 @@ class CrawlSession {
     const hasMore =
       this.pendingEmit.length > 0 ||
       (this.running && (this.queue.length > 0 || this.activeWorkers > 0));
-    if (!hasMore) this.running = false;
+    if (!hasMore) {
+      this.running = false;
+      if (!this.finishedAt) this.finishedAt = performance.now();
+    }
     return { batch, hasMore };
   }
 
   pump() {
-    while (this.running && this.activeWorkers < CONCURRENCY && this.queue.length > 0) {
+    const maxWorkers = clampInt(this.config.concurrency, 1, 12, DEFAULT_SETTINGS.concurrency);
+    while (this.running && this.activeWorkers < maxWorkers && this.queue.length > 0) {
       const item = this.queue.shift();
       this.activeWorkers += 1;
       this.processItem(item).finally(() => {
@@ -307,6 +438,7 @@ class CrawlSession {
           this.pump();
         } else if (this.activeWorkers === 0) {
           this.running = false;
+          if (!this.finishedAt) this.finishedAt = performance.now();
           this.notifyWaiters();
         }
       });
@@ -342,21 +474,19 @@ class CrawlSession {
     const isRedirected = Boolean(finalUrl) || (!viaProxy && Boolean(res.redirected));
 
     let category = "ok";
-    let statusLabel = String(status);
+    let statusLabel = status ? `${status} ${SHORT_STATUS_TEXT[status] || "OK"}` : "200 OK";
     if (status >= 400 || status === 0) {
       category = "error";
-      statusLabel = status ? String(status) : "ERR";
+      statusLabel = status ? `${status} ${SHORT_STATUS_TEXT[status] || "Error"}` : "ERR Network";
     } else if (status >= 300 || isRedirected) {
       category = "redirect";
-      statusLabel = status >= 300 ? String(status) : `3xx→${status}`;
+      statusLabel = status >= 300 ? `${status} ${SHORT_STATUS_TEXT[status] || "Redirect"}` : `3xx → ${status}`;
     }
 
-    const itemOrigin = new URL(item.url).origin;
-    const isInternal = itemOrigin === this.seedOrigin;
     const shouldParseHtml =
       status > 0 &&
       status < 400 &&
-      isInternal &&
+      item.isInternal &&
       item.depth < this.config.maxDepth &&
       (contentType.toLowerCase().includes("text/html") ||
         contentType.toLowerCase().includes("application/xhtml+xml"));
@@ -364,7 +494,7 @@ class CrawlSession {
     const shouldParseCss =
       status > 0 &&
       status < 400 &&
-      isInternal &&
+      item.isInternal &&
       item.depth < this.config.maxDepth &&
       contentType.toLowerCase().includes("text/css");
 
@@ -376,7 +506,7 @@ class CrawlSession {
         const refOrigin = new URL(ref.url).origin;
         const nextType =
           ref.type === "Link" && refOrigin === this.seedOrigin ? "Page" : ref.type;
-        this.enqueue(ref.url, nextType, item.depth + 1, item.url);
+        this.enqueue(ref.url, nextType, item.depth + 1, item.url, ref.context);
       }
       this.pump();
     } else if (shouldParseCss) {
@@ -384,7 +514,7 @@ class CrawlSession {
       const refs = extractCssUrls(text, finalUrl || item.url);
       for (const ref of refs) {
         if (!this.running) break;
-        this.enqueue(ref.url, ref.type, item.depth + 1, item.url);
+        this.enqueue(ref.url, ref.type, item.depth + 1, item.url, ref.context);
       }
       this.pump();
     } else {
@@ -399,6 +529,8 @@ class CrawlSession {
       statusLabel,
       category,
       type,
+      scope: item.isInternal ? "Internal" : "External",
+      context: item.context || "",
       sources: item.sources,
       time: elapsed,
     };
@@ -406,6 +538,7 @@ class CrawlSession {
 
   async checkUrl(item) {
     const start = performance.now();
+    const timeoutMs = clampInt(this.config.timeoutMs, 1000, 30_000, DEFAULT_SETTINGS.timeoutMs);
     const isSameAppOrigin = new URL(item.url).origin === location.origin;
     const useConfiguredProxy = Boolean(this.config.proxy) && !isSameAppOrigin;
     const useDirectSameOriginProxy =
@@ -415,7 +548,7 @@ class CrawlSession {
       : useDirectSameOriginProxy
         ? new URL(`./__proxy?url=${encodeURIComponent(item.url)}`, document.baseURI).href
         : item.url;
-    const timed = createTimedSignal(this.controller.signal, REQUEST_TIMEOUT_MS);
+    const timed = createTimedSignal(this.controller.signal, timeoutMs);
 
     try {
       const res = await fetch(fetchTarget, {
@@ -430,9 +563,8 @@ class CrawlSession {
     } catch {
       if (this.controller.signal.aborted) return null;
 
-      // Seamlessly fall back to same-origin ./__proxy (Firebase Hosting rewrite or local dev proxy)
       if (this.useSameOriginProxy && !isSameAppOrigin) {
-        const proxyTimed = createTimedSignal(this.controller.signal, REQUEST_TIMEOUT_MS);
+        const proxyTimed = createTimedSignal(this.controller.signal, timeoutMs);
         try {
           const proxyUrl = new URL(`./__proxy?url=${encodeURIComponent(item.url)}`, document.baseURI);
           const proxyRes = await fetch(proxyUrl, {
@@ -445,7 +577,6 @@ class CrawlSession {
             this.sameOriginProxyChecked = true;
             return await this.parseResponseResult(item, proxyRes, start, true);
           }
-          // Not a proxy-enabled host
           if (!this.sameOriginProxyChecked) this.useSameOriginProxy = false;
         } catch {
           if (this.controller.signal.aborted) return null;
@@ -455,9 +586,8 @@ class CrawlSession {
         }
       }
 
-      // Probe reachability when direct CORS fetch failed without a proxy
       if (!this.config.proxy) {
-        const probeTimed = createTimedSignal(this.controller.signal, 6000);
+        const probeTimed = createTimedSignal(this.controller.signal, Math.min(6000, timeoutMs));
         try {
           const probeRes = await fetch(item.url, {
             method: "GET",
@@ -477,6 +607,8 @@ class CrawlSession {
               statusLabel: "CORS",
               category: "cors",
               type: item.type,
+              scope: item.isInternal ? "Internal" : "External",
+              context: item.context || "",
               sources: item.sources,
               time: elapsed,
             };
@@ -494,9 +626,11 @@ class CrawlSession {
         url: item.url,
         finalUrl: null,
         status: 0,
-        statusLabel: "ERR",
+        statusLabel: "ERR Network",
         category: "error",
         type: item.type,
+        scope: item.isInternal ? "Internal" : "External",
+        context: item.context || "",
         sources: item.sources,
         time: elapsed,
       };
@@ -513,11 +647,22 @@ class CrawlSession {
     return c;
   }
 
+  matchesRecord(record) {
+    if (this.filter !== "all" && record.category !== this.filter) return false;
+    if (!this.searchQuery) return true;
+    const q = this.searchQuery.toLowerCase();
+    return (
+      record.url.toLowerCase().includes(q) ||
+      record.statusLabel.toLowerCase().includes(q) ||
+      record.type.toLowerCase().includes(q) ||
+      record.scope.toLowerCase().includes(q) ||
+      record.context.toLowerCase().includes(q) ||
+      record.sources.some((s) => s.toLowerCase().includes(q))
+    );
+  }
+
   visibleResults() {
-    const list =
-      this.filter === "all"
-        ? [...this.emitted]
-        : this.emitted.filter((r) => r.category === this.filter);
+    const list = this.emitted.filter((r) => this.matchesRecord(r));
 
     if (this.sortBy) {
       const dir = this.sortDir === "asc" ? 1 : -1;
@@ -529,21 +674,17 @@ class CrawlSession {
         }
         return r.status || 200;
       };
-      const sourceKey = (r) =>
-        r.sources.length ? formatSingleSource(r.sources[0], this.seedOrigin) : "";
 
       list.sort((a, b) => {
         switch (this.sortBy) {
           case "status":
-            return (statusRank(a) - statusRank(b)) * dir || (a.id - b.id);
+            return (statusRank(a) - statusRank(b)) * dir || a.id - b.id;
           case "url":
             return a.url.localeCompare(b.url) * dir;
           case "type":
-            return a.type.localeCompare(b.type) * dir || (a.id - b.id);
-          case "source":
-            return sourceKey(a).localeCompare(sourceKey(b)) * dir || (a.id - b.id);
+            return `${a.scope} ${a.type}`.localeCompare(`${b.scope} ${b.type}`) * dir || a.id - b.id;
           case "time":
-            return (a.time - b.time) * dir || (a.id - b.id);
+            return (a.time - b.time) * dir || a.id - b.id;
           default:
             return a.id - b.id;
         }
@@ -555,13 +696,32 @@ class CrawlSession {
 
 let activeSession = null;
 
-// --- Semantic HTML Fragment Renderers ---------------------------------------
+// --- Status Labels & Descriptions -------------------------------------------
 
-const BADGE_ICONS = Object.freeze({
-  ok: "✓",
-  redirect: "↪",
-  error: "✕",
-  cors: "⊘",
+const SHORT_STATUS_TEXT = Object.freeze({
+  200: "OK",
+  201: "Created",
+  202: "Accepted",
+  204: "No Content",
+  206: "Partial",
+  301: "Redirect",
+  302: "Found",
+  303: "See Other",
+  304: "Not Mod",
+  307: "Temp Redir",
+  308: "Perm Redir",
+  400: "Bad Req",
+  401: "Unauth",
+  403: "Forbidden",
+  404: "Not Found",
+  405: "Not Allowed",
+  408: "Timeout",
+  410: "Gone",
+  429: "Rate Limit",
+  500: "Server Err",
+  502: "Bad Gw",
+  503: "Unavail",
+  504: "Gw Timeout",
 });
 
 const STATUS_DESCRIPTIONS = Object.freeze({
@@ -610,24 +770,295 @@ function describeStatus(record) {
   return `HTTP ${record.statusLabel}`;
 }
 
+// --- Semantic HTML Renderers ------------------------------------------------
+
+const ICONS = Object.freeze({
+  link: `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
+  radar: `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><line x1="12" y1="12" x2="18.5" y2="5.5"/></svg>`,
+  arrowBack: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>`,
+  copy: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+  refresh: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
+  stop: `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`,
+  search: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`,
+});
+
+function renderRecentAuditsSection() {
+  const list = loadRecentAudits();
+  const countLabel = `${list.length} local run${list.length === 1 ? "" : "s"}`;
+
+  if (!list.length) {
+    return `<section id="recent-audits" aria-labelledby="recent-audits-heading">
+      <header>
+        <h2 id="recent-audits-heading">Recent audits</h2>
+        <small id="recent-audits-count">${countLabel}</small>
+      </header>
+      <p data-empty-state>No recent audits yet. Enter a full URL including https:// above to begin an audit.</p>
+    </section>`;
+  }
+
+  const items = list
+    .map((item, idx) => {
+      const shortUrl = escapeHtml(displayHostPath(item.url));
+      const fullUrl = escapeHtml(item.url);
+      const metrics =
+        item.total !== null
+          ? `${item.total} link${item.total === 1 ? "" : "s"} · ${item.broken} broken · ${formatDuration(item.durationMs)}`
+          : "Saved target URL";
+      const relTime = escapeHtml(formatRelativeTime(item.timestamp));
+      return `<li id="recent-${idx}">
+        <button type="button" data-recent-url="${fullUrl}" title="${fullUrl}">
+          <strong>${shortUrl}</strong>
+          <small>${escapeHtml(metrics)}</small>
+          <span data-recent-meta>
+            <span data-badge="${escapeHtml(item.badgeCategory || "ok")}" role="status">${escapeHtml(item.badgeText || "200 OK")}</span>
+            <time>${relTime}</time>
+          </span>
+        </button>
+        <button type="button" data-remove-recent="${fullUrl}" aria-label="Remove ${shortUrl}">✕</button>
+      </li>`;
+    })
+    .join("");
+
+  return `<section id="recent-audits" aria-labelledby="recent-audits-heading">
+    <header>
+      <h2 id="recent-audits-heading">Recent audits</h2>
+      <small id="recent-audits-count">${countLabel}</small>
+    </header>
+    <ul>${items}</ul>
+  </section>`;
+}
+
+function renderHomeView(prefillUrl = "") {
+  return `<search>
+    <article class="scan-console">
+      <form
+        id="scan-form"
+        hx-post="./api/crawl/start"
+        hx-target="#workspace"
+        hx-swap="innerHTML transition:true"
+        hx-status:422="target:#url-error swap:innerHTML"
+        hx-sync="this:replace"
+      >
+        <fieldset>
+          <label for="target-url">
+            <span>Target URL</span>
+            <span data-input-wrap>
+              ${ICONS.link}
+              <input
+                type="url"
+                id="target-url"
+                name="url"
+                required
+                inputmode="url"
+                autocomplete="url"
+                value="${escapeHtml(prefillUrl)}"
+                placeholder="https://example.com"
+                data-error="url-error"
+                aria-invalid="false"
+              >
+              <kbd aria-hidden="true">⌘ Enter</kbd>
+            </span>
+          </label>
+
+          <button id="scan-submit-btn" type="submit" data-variant="primary">
+            ${ICONS.radar}
+            <span>Scan Site</span>
+          </button>
+        </fieldset>
+
+        <p id="url-error" data-error-msg>
+          <span role="img" aria-label="Error">✕</span> Enter a full URL including https:// or http:// to begin an audit.
+        </p>
+      </form>
+    </article>
+  </search>
+  ${renderRecentAuditsSection()}`;
+}
+
+function renderHeaderStatus(session) {
+  const counts = session.counts();
+  const discovered = session.discovered.size;
+  if (session.isActive) {
+    return counts.all === 0
+      ? "Scanning…"
+      : `Scanning ${counts.all} / ${discovered} · ${formatDuration(session.elapsedMs)}`;
+  }
+  return `Completed in ${formatDuration(session.elapsedMs)} · ${counts.all} link${counts.all === 1 ? "" : "s"}`;
+}
+
+function renderHeaderBadge(session) {
+  const counts = session.counts();
+  if (session.isActive) {
+    return `<span id="results-status-badge" data-badge="cors" role="status">Scanning…</span>`;
+  }
+  if (counts.error > 0) {
+    return `<span id="results-status-badge" data-badge="error" role="status">${counts.error} Broken</span>`;
+  }
+  if (counts.redirect > 0) {
+    return `<span id="results-status-badge" data-badge="redirect" role="status">${counts.redirect} Redirect${counts.redirect === 1 ? "" : "s"}</span>`;
+  }
+  return `<span id="results-status-badge" data-badge="ok" role="status">All Healthy</span>`;
+}
+
+function renderResultsActions(session) {
+  const encodedUrl = escapeHtml(session.seedUrl);
+  const stopItem = session.isActive
+    ? `<li>
+        <button
+          id="scan-stop-btn"
+          type="button"
+          data-variant="danger"
+          hx-post="./api/crawl/stop"
+          hx-target="#crawl-driver"
+          hx-swap="outerHTML"
+        >${ICONS.stop}<span>Stop</span></button>
+      </li>`
+    : "";
+
+  return `<menu id="results-actions">
+    ${stopItem}
+    <li>
+      <button type="button" id="copy-report-btn" data-variant="secondary" data-copy-report>
+        ${ICONS.copy}<span>Copy Report</span>
+      </button>
+    </li>
+    <li>
+      <button
+        type="button"
+        id="rescan-btn"
+        data-variant="primary"
+        data-rescan-url="${encodedUrl}"
+      >${ICONS.refresh}<span>Re-scan</span></button>
+    </li>
+  </menu>`;
+}
+
+function renderSummaryStrip(session) {
+  const counts = session.counts();
+  return `<section id="audit-summary" aria-label="Audit summary">
+    <article data-metric="total">
+      <p>Total links</p>
+      <output>${counts.all}</output>
+    </article>
+    <article data-metric="broken">
+      <p>Broken (4xx/5xx)</p>
+      <output>${counts.error}</output>
+    </article>
+    <article data-metric="redirect">
+      <p>Redirects (3xx)</p>
+      <output>${counts.redirect}</output>
+    </article>
+    <article data-metric="ok">
+      <p>Healthy (200 OK)</p>
+      <output>${counts.ok}</output>
+    </article>
+  </section>`;
+}
+
+function renderFilterBarContent(session) {
+  const counts = session.counts();
+  const tabs = [
+    { key: "all", label: "All", count: counts.all, show: true },
+    { key: "error", label: "Broken", count: counts.error, show: true },
+    { key: "redirect", label: "Redirects", count: counts.redirect, show: true },
+    { key: "ok", label: "Healthy", count: counts.ok, show: true },
+    { key: "cors", label: "CORS", count: counts.cors, show: counts.cors > 0 },
+  ];
+
+  return tabs
+    .filter((t) => t.show)
+    .map(
+      (t) => `<button
+        id="filter-btn-${t.key}"
+        type="button"
+        role="tab"
+        aria-selected="${session.filter === t.key ? "true" : "false"}"
+        hx-get="./api/crawl/filter?status=${t.key}"
+        hx-target="#results-body"
+        hx-swap="innerMorph transition:true"
+      >${t.label} (${t.count})</button>`
+    )
+    .join("");
+}
+
+function renderExportMenu(session) {
+  if (session.isActive || session.emitted.length === 0) {
+    return `<menu id="export-menu" aria-label="Export results" hidden></menu>`;
+  }
+  return `<menu id="export-menu" aria-label="Export results">
+    <li><button type="button" data-export="csv" aria-label="Export CSV">CSV</button></li>
+    <li><button type="button" data-export="json" aria-label="Export JSON">JSON</button></li>
+    <li><button type="button" data-export="curl" aria-label="Export cURL script">cURL</button></li>
+  </menu>`;
+}
+
+function renderTableHead(session) {
+  const cols = [
+    { key: "status", label: "Status" },
+    { key: "url", label: "Target URL & Source" },
+    { key: "type", label: "Type" },
+    { key: "time", label: "Latency" },
+  ];
+
+  const cells = cols
+    .map((col) => {
+      const isActive = session.sortBy === col.key;
+      const ariaSort = isActive
+        ? ` aria-sort="${session.sortDir === "asc" ? "ascending" : "descending"}"`
+        : "";
+      const arrow = isActive ? (session.sortDir === "asc" ? " ↑" : " ↓") : "";
+      return `<th scope="col"${ariaSort}>
+        <button
+          type="button"
+          hx-get="./api/crawl/sort?by=${col.key}"
+          hx-target="#results-body"
+          hx-swap="innerMorph transition:true"
+        >${col.label}${arrow}</button>
+      </th>`;
+    })
+    .join("");
+
+  return `<thead><tr>${cells}</tr></thead>`;
+}
+
+function renderRowSubline(record, seedOrigin) {
+  const parts = [];
+  if (record.finalUrl) {
+    const dest = escapeHtml(formatSingleSource(record.finalUrl, seedOrigin));
+    parts.push(`Redirects to <code>${dest}</code>`);
+  }
+
+  if (record.sources.length) {
+    const primary = record.sources[0];
+    const label = escapeHtml(formatSingleSource(primary, seedOrigin));
+    const extra = record.sources.length > 1 ? ` (+${record.sources.length - 1})` : "";
+    parts.push(
+      `Found on <a href="${escapeHtml(primary)}" target="_blank" rel="noopener noreferrer">${label}</a>${extra}`
+    );
+  } else {
+    parts.push("Seed URL");
+  }
+
+  if (record.context && record.context !== "Seed URL") {
+    parts.push(escapeHtml(record.context));
+  } else if (record.type) {
+    parts.push(escapeHtml(record.type));
+  }
+
+  if (record.category === "cors" && record.sources.length === 0) {
+    parts.push(`<button type="button" data-open-settings>Set CORS proxy</button>`);
+  }
+
+  return parts.join(" · ");
+}
+
 function renderRow(record, seedOrigin, withTransitionName = true) {
-  const icon = BADGE_ICONS[record.category] || "•";
-  const sourceHtml = renderSourceCell(record.sources, seedOrigin);
   const tipId = `status-tip-${record.id}`;
   const tipText = describeStatus(record);
   const vtStyle = withTransitionName ? ` style="--vt: url-row-${record.id}"` : "";
-  let subNote = "";
-  if (record.finalUrl) {
-    subNote = `<small><span aria-hidden="true">↪</span> ${escapeHtml(record.finalUrl)}</small>`;
-  } else if (record.category === "cors" && record.sources.length === 0) {
-    subNote = `<small><button type="button" data-open-settings>CORS blocked · Set proxy</button></small>`;
-  }
+  const latencyText = `${record.time}ms`;
 
   return `<tr id="url-row-${record.id}"${vtStyle} data-status="${record.category}">
-    <th scope="row">
-      <a href="${escapeHtml(record.url)}" target="_blank" rel="noopener noreferrer"><span>${escapeHtml(record.url)}</span></a>
-      ${subNote}
-    </th>
     <td>
       <button
         type="button"
@@ -636,73 +1067,25 @@ function renderRow(record, seedOrigin, withTransitionName = true) {
         popovertarget="${tipId}"
         popovertargetaction="show"
         aria-expanded="false"
-      ><span aria-hidden="true">${icon}</span> ${escapeHtml(record.statusLabel)}</button>
+      >${escapeHtml(record.statusLabel)}</button>
       <p id="${tipId}" popover="hint" role="tooltip">${escapeHtml(tipText)}</p>
     </td>
-    <td>${escapeHtml(record.type)}</td>
-    <td title="${escapeHtml(record.sources.join(", "))}">${sourceHtml}</td>
-    <td>${record.time} ms</td>
+    <th scope="row">
+      <a href="${escapeHtml(record.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(record.url)}</a>
+      <small>${renderRowSubline(record, seedOrigin)}</small>
+    </th>
+    <td data-latency="${latencyText}">${escapeHtml(record.scope)}</td>
+    <td>${latencyText}</td>
   </tr>`;
 }
 
-function renderFilterBarContent(session) {
-  const counts = session.counts();
-  const totalDiscovered = session.discovered.size;
-  const active = session.isActive;
-  const summary = active
-    ? counts.all === 0
-      ? "Scanning…"
-      : `Scanning ${counts.all} / ${totalDiscovered}`
-    : `${counts.all} URL${counts.all === 1 ? "" : "s"}`;
-
-  const pills = [
-    { key: "all", label: "All", count: counts.all, show: true },
-    { key: "ok", label: "2xx", count: counts.ok, show: true },
-    { key: "redirect", label: "3xx", count: counts.redirect, show: true },
-    { key: "error", label: "4xx/5xx", count: counts.error, show: true },
-    { key: "cors", label: "CORS", count: counts.cors, show: counts.cors > 0 },
-  ];
-
-  const buttons = pills
-    .filter((p) => p.show)
-    .map(
-      (p) => `<button
-        id="filter-btn-${p.key}"
-        type="button"
-        data-filter="${p.key}"
-        aria-pressed="${session.filter === p.key ? "true" : "false"}"
-        hx-get="./api/crawl/filter?status=${p.key}"
-        hx-target="#results-body"
-        hx-swap="innerMorph transition:true"
-      >${p.label} <span>${p.count}</span></button>`
-    )
-    .join("");
-
-  const exportsMenu =
-    !active && counts.all > 0
-      ? `<menu id="export-menu" aria-label="Export results">
-          <li><button type="button" data-export="csv" aria-label="Export CSV">CSV</button></li>
-          <li><button type="button" data-export="json" aria-label="Export JSON">JSON</button></li>
-          <li><button type="button" data-export="curl" aria-label="Export cURL script">cURL</button></li>
-        </menu>`
-      : "";
-
-  return `${buttons}<output id="crawl-summary" aria-live="polite" data-scanning="${active ? "true" : "false"}">${summary}</output>${exportsMenu}`;
-}
-
-function renderScanControls(running) {
-  if (running) {
-    return `<button id="scan-submit-btn" type="submit">Scan</button>
-      <button
-        id="scan-stop-btn"
-        type="button"
-        data-variant="danger"
-        hx-post="./api/crawl/stop"
-        hx-target="#crawl-driver"
-        hx-swap="outerHTML"
-      >Stop</button>`;
-  }
-  return `<button id="scan-submit-btn" type="submit">Scan</button>`;
+function renderEmptyRowsMessage(session) {
+  const text = session.isActive
+    ? "Waiting for matching links…"
+    : session.searchQuery
+      ? `No links match "${escapeHtml(session.searchQuery)}".`
+      : "No links in this category.";
+  return `<tr data-empty-row><td colspan="4">${text}</td></tr>`;
 }
 
 function renderProgress(session) {
@@ -727,39 +1110,69 @@ function renderDriver(hasMore) {
     hx-get="./api/crawl/next"
     hx-trigger="load"
     hx-target="#results-body"
-    hx-swap="beforeend transition:true"
+    hx-swap="beforeend"
     hx-sync="this:queue"
   ></output>`;
 }
 
-function renderTableHead(session) {
-  const cols = [
-    { key: "url", label: "URL" },
-    { key: "status", label: "Status" },
-    { key: "type", label: "Type" },
-    { key: "source", label: "Source" },
-    { key: "time", label: "Time" },
-  ];
-
-  const cells = cols
-    .map((col) => {
-      const isActive = session.sortBy === col.key;
-      const ariaSort = isActive
-        ? ` aria-sort="${session.sortDir === "asc" ? "ascending" : "descending"}"`
-        : "";
-      const arrow = isActive ? (session.sortDir === "asc" ? " ↑" : " ↓") : "";
-      return `<th scope="col"${ariaSort}>
+function renderResultsView(session) {
+  return `<section class="results-header">
+    <div>
+      <nav aria-label="Breadcrumb">
         <button
           type="button"
-          hx-get="./api/crawl/sort?by=${col.key}"
-          hx-target="#results-body"
-          hx-swap="innerMorph transition:true"
-        >${col.label}${arrow}</button>
-      </th>`;
-    })
-    .join("");
+          id="new-scan-btn"
+          hx-get="./api/crawl/home"
+          hx-target="#workspace"
+          hx-swap="innerHTML transition:true"
+        >${ICONS.arrowBack}<span>New scan</span></button>
+        <span aria-hidden="true">/</span>
+        <output id="results-header-status" aria-live="polite">${escapeHtml(renderHeaderStatus(session))}</output>
+      </nav>
+      <hgroup>
+        <h1 title="${escapeHtml(session.seedUrl)}">${escapeHtml(session.seedUrl)}</h1>
+        ${renderHeaderBadge(session)}
+      </hgroup>
+    </div>
+    ${renderResultsActions(session)}
+  </section>
 
-  return `<thead><tr>${cells}</tr></thead>`;
+  ${renderProgress(session)}
+  ${renderSummaryStrip(session)}
+
+  <section class="results-controls">
+    <nav id="filter-bar" role="tablist" aria-label="Filter results by status">
+      ${renderFilterBarContent(session)}
+    </nav>
+
+    <div data-search-export>
+      <label>
+        ${ICONS.search}
+        <input
+          id="results-search"
+          type="search"
+          name="q"
+          value="${escapeHtml(session.searchQuery)}"
+          placeholder="Filter URLs or status..."
+          aria-label="Filter URLs or status"
+          hx-get="./api/crawl/search"
+          hx-trigger="input changed delay:150ms, search"
+          hx-target="#results-body"
+          hx-swap="innerMorph"
+        >
+      </label>
+      ${renderExportMenu(session)}
+    </div>
+  </section>
+
+  <section id="results-region" tabindex="0" role="region" aria-labelledby="results-caption">
+    <table>
+      <caption id="results-caption" data-sr-only>Audited links for ${escapeHtml(session.seedUrl)}</caption>
+      ${renderTableHead(session)}
+      <tbody id="results-body"></tbody>
+    </table>
+  </section>
+  ${renderDriver(session.isActive)}`;
 }
 
 function htmlResponse(body, status = 200, extraHeaders = {}) {
@@ -773,14 +1186,21 @@ function htmlResponse(body, status = 200, extraHeaders = {}) {
   });
 }
 
-// Track user scroll activity & in-flight transitions so View Transitions never freeze or queue-flicker mid-scroll
+// --- Scroll & View Transition Guards ----------------------------------------
+
 let lastScrollTime = 0;
 let transitionInFlight = false;
 const markScrolling = () => {
   lastScrollTime = performance.now();
 };
 window.addEventListener("scroll", markScrolling, { passive: true });
-document.getElementById("results-region")?.addEventListener("scroll", markScrolling, { passive: true });
+document.addEventListener(
+  "scroll",
+  (e) => {
+    if (e.target?.id === "results-region") markScrolling();
+  },
+  { passive: true, capture: true }
+);
 
 function isRecentlyScrolling() {
   return performance.now() - lastScrollTime < 220;
@@ -788,7 +1208,7 @@ function isRecentlyScrolling() {
 
 function isBottomVisibleInResults() {
   const region = document.getElementById("results-region");
-  if (!region || region.hidden) return false;
+  if (!region) return false;
   const distFromBottom = region.scrollHeight - region.scrollTop - region.clientHeight;
   return distFromBottom <= 140;
 }
@@ -799,15 +1219,14 @@ function clearRowTransitions() {
   }
 }
 
-// Mark rows currently inside #results-region's visible scrollport (optionally limited to a set of new rows)
 function markVisibleRowTransitions(onlyRows = null) {
   const region = document.getElementById("results-region");
-  if (!region || region.hidden) return;
+  if (!region) return;
   const regionRect = region.getBoundingClientRect();
   const thead = region.querySelector("thead");
   const topBound = thead ? Math.max(regionRect.top, thead.getBoundingClientRect().bottom) : regionRect.top;
   const bottomBound = regionRect.bottom;
-  const candidates = onlyRows || region.querySelectorAll("#results-body tr");
+  const candidates = onlyRows || region.querySelectorAll("#results-body tr:not([data-empty-row])");
 
   for (const row of candidates) {
     const r = row.getBoundingClientRect();
@@ -821,11 +1240,13 @@ document.addEventListener("htmx:before:viewTransition", (event) => {
   if (!detail?.task) return;
   transitionInFlight = true;
   const swapSpec = String(detail.ctx?.swap || "");
+  const targetId = detail.ctx?.target?.id || "";
+  if (targetId !== "results-body") return;
+
   const isAppend = swapSpec.startsWith("beforeend") || swapSpec.startsWith("append");
   const origTask = detail.task;
 
   if (isAppend) {
-    // On append, NEVER freeze existing rows into top-layer snapshots; animate ONLY newly added visible rows
     clearRowTransitions();
     const existing = new Set(document.querySelectorAll("#results-body tr"));
     detail.task = async () => {
@@ -834,7 +1255,6 @@ document.addEventListener("htmx:before:viewTransition", (event) => {
       markVisibleRowTransitions(added);
     };
   } else {
-    // On filter/sort morph, transition only rows visible inside #results-region's scrollport
     markVisibleRowTransitions();
     detail.task = async () => {
       await origTask();
@@ -854,6 +1274,23 @@ async function handleVirtualRequest(action, requestInit) {
   const url = new URL(action, document.baseURI);
   const route = url.pathname.slice(url.pathname.indexOf("/api/crawl/"));
 
+  if (route === "/api/crawl/home") {
+    const previousUrl = activeSession?.seedUrl || "";
+    if (activeSession) {
+      const wasActive = activeSession.isActive;
+      activeSession.stop();
+      if (wasActive && activeSession.emitted.length > 0) {
+        upsertRecentAudit(summarizeAuditForHistory(activeSession));
+      }
+      activeSession = null;
+    }
+
+    const workspace = document.getElementById("workspace");
+    if (workspace) workspace.dataset.view = "home";
+
+    return htmlResponse(renderHomeView(previousUrl));
+  }
+
   if (route === "/api/crawl/start") {
     const params =
       requestInit.body instanceof URLSearchParams
@@ -864,36 +1301,37 @@ async function handleVirtualRequest(action, requestInit) {
 
     if (!seedUrl) {
       return htmlResponse(
-        `<span role="img" aria-label="Error">✕</span> Enter a valid URL starting with https:// or http://.`,
+        `<span role="img" aria-label="Error">✕</span> Enter a full URL including https:// or http:// to begin an audit.`,
         422
       );
     }
 
     if (activeSession) activeSession.stop();
     activeSession = new CrawlSession(seedUrl, settings);
+    upsertRecentAudit({
+      url: seedUrl,
+      timestamp: Date.now(),
+      total: 0,
+      broken: 0,
+      redirects: 0,
+      durationMs: 0,
+      badgeText: "Running",
+      badgeCategory: "cors",
+    });
 
-    // Reveal the results table container and show scanning state immediately
-    document.getElementById("results-region")?.removeAttribute("hidden");
-    document.getElementById("filter-bar")?.removeAttribute("hidden");
-    const errEl = document.getElementById("url-error");
-    if (errEl) errEl.removeAttribute("data-visible");
+    const workspace = document.getElementById("workspace");
+    if (workspace) workspace.dataset.view = "results";
 
-    return htmlResponse(
-      `<hx-partial hx-target="#filter-bar" hx-swap="innerMorph">${renderFilterBarContent(activeSession)}</hx-partial>
-      <hx-partial hx-target="#scan-controls" hx-swap="innerMorph">${renderScanControls(true)}</hx-partial>
-      <hx-partial hx-target="#crawl-progress" hx-swap="outerMorph">${renderProgress(activeSession)}</hx-partial>
-      <hx-partial hx-target="#results-region thead" hx-swap="outerHTML">${renderTableHead(activeSession)}</hx-partial>
-      <hx-partial hx-target="#crawl-driver" hx-swap="outerHTML">${renderDriver(true)}</hx-partial>`,
-      200,
-      { "HX-Reswap": "innerHTML swapEmpty:true" }
-    );
+    return htmlResponse(renderResultsView(activeSession));
   }
 
   if (route === "/api/crawl/next") {
     if (!activeSession) {
-      return htmlResponse(`<hx-partial hx-target="#crawl-driver" hx-swap="outerHTML">${renderDriver(false)}</hx-partial>`, 200, {
-        "HX-Reswap": "none",
-      });
+      return htmlResponse(
+        `<hx-partial hx-target="#crawl-driver" hx-swap="outerHTML">${renderDriver(false)}</hx-partial>`,
+        200,
+        { "HX-Reswap": "none" }
+      );
     }
 
     const session = activeSession;
@@ -902,20 +1340,23 @@ async function handleVirtualRequest(action, requestInit) {
       return htmlResponse("", 204);
     }
 
-    const matching =
-      session.filter === "all"
-        ? batch
-        : batch.filter((r) => r.category === session.filter);
+    if (!hasMore) {
+      upsertRecentAudit(summarizeAuditForHistory(session));
+    }
 
+    const matching = batch.filter((r) => session.matchesRecord(r));
     const rowsHtml = matching.map((r) => renderRow(r, session.seedOrigin, true)).join("");
     const partials = `
-      <hx-partial hx-target="#filter-bar" hx-swap="innerMorph">${renderFilterBarContent(session)}</hx-partial>
-      <hx-partial hx-target="#scan-controls" hx-swap="innerMorph">${renderScanControls(hasMore)}</hx-partial>
+      <hx-partial hx-target="#results-header-status" hx-swap="innerHTML">${escapeHtml(renderHeaderStatus(session))}</hx-partial>
+      <hx-partial hx-target="#results-status-badge" hx-swap="outerMorph">${renderHeaderBadge(session)}</hx-partial>
+      <hx-partial hx-target="#results-actions" hx-swap="outerMorph">${renderResultsActions(session)}</hx-partial>
       <hx-partial hx-target="#crawl-progress" hx-swap="outerMorph">${renderProgress(session)}</hx-partial>
+      <hx-partial hx-target="#audit-summary" hx-swap="outerMorph">${renderSummaryStrip(session)}</hx-partial>
+      <hx-partial hx-target="#filter-bar" hx-swap="innerMorph">${renderFilterBarContent(session)}</hx-partial>
+      <hx-partial hx-target="#export-menu" hx-swap="outerMorph">${renderExportMenu(session)}</hx-partial>
       <hx-partial hx-target="#crawl-driver" hx-swap="outerHTML">${renderDriver(hasMore)}</hx-partial>
     `;
 
-    // Skip View Transition when no rows match, while scrolling, when scrolled away from bottom, or if a transition is already running
     let headers = {};
     if (!rowsHtml) {
       headers = { "HX-Reswap": "none" };
@@ -926,12 +1367,17 @@ async function handleVirtualRequest(action, requestInit) {
   }
 
   if (route === "/api/crawl/stop") {
-    if (activeSession) activeSession.stop();
+    if (activeSession) {
+      activeSession.stop();
+      upsertRecentAudit(summarizeAuditForHistory(activeSession));
+    }
     const partials = activeSession
       ? `
-        <hx-partial hx-target="#filter-bar" hx-swap="innerMorph">${renderFilterBarContent(activeSession)}</hx-partial>
-        <hx-partial hx-target="#scan-controls" hx-swap="innerMorph">${renderScanControls(false)}</hx-partial>
+        <hx-partial hx-target="#results-header-status" hx-swap="innerHTML">${escapeHtml(renderHeaderStatus(activeSession))}</hx-partial>
+        <hx-partial hx-target="#results-status-badge" hx-swap="outerMorph">${renderHeaderBadge(activeSession)}</hx-partial>
+        <hx-partial hx-target="#results-actions" hx-swap="outerMorph">${renderResultsActions(activeSession)}</hx-partial>
         <hx-partial hx-target="#crawl-progress" hx-swap="outerMorph">${renderProgress(activeSession)}</hx-partial>
+        <hx-partial hx-target="#export-menu" hx-swap="outerMorph">${renderExportMenu(activeSession)}</hx-partial>
       `
       : "";
     return htmlResponse(`${renderDriver(false)}${partials}`);
@@ -939,18 +1385,29 @@ async function handleVirtualRequest(action, requestInit) {
 
   if (route === "/api/crawl/filter") {
     if (!activeSession) return htmlResponse("", 204);
-    const status = url.searchParams.get("status") || "all";
-    activeSession.filter = status;
+    activeSession.filter = url.searchParams.get("status") || "all";
 
     const visible = activeSession.visibleResults();
-    const rowsHtml = visible
-      .map((r) => renderRow(r, activeSession.seedOrigin, true))
-      .join("");
+    const rowsHtml = visible.length
+      ? visible.map((r) => renderRow(r, activeSession.seedOrigin, true)).join("")
+      : renderEmptyRowsMessage(activeSession);
 
     return htmlResponse(`
       ${rowsHtml}
       <hx-partial hx-target="#filter-bar" hx-swap="innerMorph">${renderFilterBarContent(activeSession)}</hx-partial>
     `);
+  }
+
+  if (route === "/api/crawl/search") {
+    if (!activeSession) return htmlResponse("", 204);
+    activeSession.searchQuery = (url.searchParams.get("q") || "").trim();
+
+    const visible = activeSession.visibleResults();
+    const rowsHtml = visible.length
+      ? visible.map((r) => renderRow(r, activeSession.seedOrigin, false)).join("")
+      : renderEmptyRowsMessage(activeSession);
+
+    return htmlResponse(rowsHtml);
   }
 
   if (route === "/api/crawl/sort") {
@@ -964,9 +1421,9 @@ async function handleVirtualRequest(action, requestInit) {
     }
 
     const visible = activeSession.visibleResults();
-    const rowsHtml = visible
-      .map((r) => renderRow(r, activeSession.seedOrigin, true))
-      .join("");
+    const rowsHtml = visible.length
+      ? visible.map((r) => renderRow(r, activeSession.seedOrigin, true)).join("")
+      : renderEmptyRowsMessage(activeSession);
 
     const region = document.getElementById("results-region");
     if (region) region.scrollTop = 0;
@@ -1122,24 +1579,80 @@ function initValidationSync() {
   );
 }
 
-// --- Single-Line Overflow Fallback (single-line-overflow) -------------------
+// --- Scope Chips, Recent Audits, Re-scan & Keyboard Shortcut ----------------
 
-function initTruncationFallback() {
-  if (CSS.supports("animation-timeline", "scroll()")) return;
-  const observer = new ResizeObserver((entries) => {
-    for (const { target } of entries) {
-      target.toggleAttribute("data-truncated", target.scrollWidth > target.clientWidth);
+function refreshRecentAudits() {
+  const recentEl = document.getElementById("recent-audits");
+  if (recentEl) recentEl.outerHTML = renderRecentAuditsSection();
+}
+
+function triggerScan(targetUrl) {
+  if (typeof window.htmx?.ajax === "function") {
+    window.htmx.ajax("POST", "./api/crawl/start", {
+      target: "#workspace",
+      swap: "innerHTML transition:true",
+      values: { url: targetUrl },
+    });
+    return;
+  }
+  const form = document.getElementById("scan-form");
+  const input = document.getElementById("target-url");
+  if (form && input) {
+    input.value = targetUrl;
+    form.requestSubmit();
+  }
+}
+
+function initInteractions() {
+  refreshRecentAudits();
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && e.target?.id === "target-url") {
+      e.preventDefault();
+      document.getElementById("scan-form")?.requestSubmit();
     }
   });
 
-  const observeLinks = (root) => {
-    root.querySelectorAll("#results-body th > a").forEach((link) => observer.observe(link));
-  };
+  document.addEventListener("click", (e) => {
+    // Remove recent audit entry
+    const removeBtn = e.target.closest?.("button[data-remove-recent]");
+    if (removeBtn) {
+      removeRecentAudit(removeBtn.dataset.removeRecent);
+      refreshRecentAudits();
+      document.getElementById("target-url")?.focus();
+      return;
+    }
 
-  document.addEventListener("htmx:after:swap", () => observeLinks(document));
+    // Re-run recent audit
+    const repeatBtn = e.target.closest?.("button[data-recent-url]");
+    if (repeatBtn) {
+      triggerScan(repeatBtn.dataset.recentUrl);
+      return;
+    }
+
+    // Re-scan button on results header
+    const rescanBtn = e.target.closest?.("button[data-rescan-url]");
+    if (rescanBtn) {
+      triggerScan(rescanBtn.dataset.rescanUrl);
+      return;
+    }
+
+    // Copy report button
+    const copyBtn = e.target.closest?.("button[data-copy-report]");
+    if (copyBtn) {
+      copyReportToClipboard(copyBtn);
+      return;
+    }
+
+    // Export buttons
+    const exportBtn = e.target.closest?.("button[data-export]");
+    if (exportBtn) {
+      exportResults(exportBtn.dataset.export);
+    }
+  });
 }
 
-// --- Settings Dialog --------------------------------------------------------
+// --- Settings Dialog (declarative commandfor + fallback) --------------------
 
 function initSettingsDialog() {
   const trigger = document.getElementById("settings-trigger");
@@ -1148,19 +1661,27 @@ function initSettingsDialog() {
   if (!trigger || !dialog || !form) return;
 
   const populate = () => {
-    form.elements.proxy.value = settings.proxy;
-    form.elements.maxUrls.value = String(settings.maxUrls);
+    form.elements.timeoutMs.value = String(settings.timeoutMs);
     form.elements.maxDepth.value = String(settings.maxDepth);
+    form.elements.concurrency.value = String(settings.concurrency);
+    form.elements.maxUrls.value = String(settings.maxUrls);
+    form.elements.proxy.value = settings.proxy;
   };
 
-  const openDialog = () => {
+  // Populate fields before declarative command="show-modal" opens the dialog
+  trigger.addEventListener("click", () => {
     populate();
-    dialog.showModal();
-  };
+    // Fallback if neither native Invoker Commands nor polyfill opened it
+    queueMicrotask(() => {
+      if (!dialog.open) dialog.showModal();
+    });
+  });
 
-  trigger.addEventListener("click", openDialog);
   document.addEventListener("click", (e) => {
-    if (e.target.closest?.("[data-open-settings]")) openDialog();
+    if (e.target.closest?.("[data-open-settings]")) {
+      populate();
+      if (!dialog.open) dialog.showModal();
+    }
   });
 
   // Fallback light-dismiss for browsers without closedby="any"
@@ -1171,9 +1692,12 @@ function initSettingsDialog() {
   dialog.addEventListener("close", () => {
     if (dialog.returnValue === "save") {
       settings = {
-        proxy: form.elements.proxy.value.trim(),
-        maxUrls: clampInt(form.elements.maxUrls.value, 10, 500, DEFAULT_SETTINGS.maxUrls),
+        ...settings,
+        timeoutMs: clampInt(form.elements.timeoutMs.value, 1000, 30_000, DEFAULT_SETTINGS.timeoutMs),
         maxDepth: clampInt(form.elements.maxDepth.value, 1, 8, DEFAULT_SETTINGS.maxDepth),
+        concurrency: clampInt(form.elements.concurrency.value, 1, 12, DEFAULT_SETTINGS.concurrency),
+        maxUrls: clampInt(form.elements.maxUrls.value, 10, 500, DEFAULT_SETTINGS.maxUrls),
+        proxy: form.elements.proxy.value.trim(),
       };
       saveSettings(settings);
     } else if (dialog.returnValue === "reset") {
@@ -1183,7 +1707,49 @@ function initSettingsDialog() {
   });
 }
 
-// --- Export Handlers (CSV, JSON, cURL) --------------------------------------
+// --- Copy Report & Export Handlers (CSV, JSON, cURL) ------------------------
+
+async function copyReportToClipboard(button) {
+  if (!activeSession) return;
+  const counts = activeSession.counts();
+  const broken = activeSession.emitted.filter((r) => r.category === "error");
+  const redirects = activeSession.emitted.filter((r) => r.category === "redirect");
+
+  const lines = [
+    `Link Checker Audit: ${activeSession.seedUrl}`,
+    `Total: ${counts.all} | Healthy: ${counts.ok} | Redirects: ${counts.redirect} | Broken: ${counts.error} | Duration: ${formatDuration(activeSession.elapsedMs)}`,
+  ];
+
+  if (broken.length) {
+    lines.push("", "Broken links:");
+    for (const r of broken) {
+      const src = r.sources[0] ? ` (from ${formatSingleSource(r.sources[0], activeSession.seedOrigin)})` : "";
+      lines.push(`- [${r.statusLabel}] ${r.url}${src}`);
+    }
+  }
+
+  if (redirects.length) {
+    lines.push("", "Redirects:");
+    for (const r of redirects) {
+      const target = r.finalUrl ? ` -> ${r.finalUrl}` : "";
+      lines.push(`- [${r.statusLabel}] ${r.url}${target}`);
+    }
+  }
+
+  try {
+    await navigator.clipboard.writeText(lines.join("\n"));
+    const label = button.querySelector("span");
+    if (label) {
+      const prev = label.textContent;
+      label.textContent = "Copied";
+      setTimeout(() => {
+        label.textContent = prev;
+      }, 1500);
+    }
+  } catch {
+    // Ignore clipboard permission errors
+  }
+}
 
 function escapeCsvCell(value) {
   const str = String(value ?? "");
@@ -1220,7 +1786,7 @@ function exportResults(format) {
   const slug = exportSlug(activeSession.seedUrl);
 
   if (format === "csv") {
-    const header = ["url", "final_url", "status", "category", "type", "sources", "time_ms"];
+    const header = ["url", "final_url", "status", "category", "scope", "type", "sources", "time_ms"];
     const lines = [
       header.join(","),
       ...rows.map((r) =>
@@ -1229,6 +1795,7 @@ function exportResults(format) {
           r.finalUrl || "",
           r.statusLabel,
           r.category,
+          r.scope,
           r.type,
           r.sources.join(" "),
           r.time,
@@ -1246,6 +1813,7 @@ function exportResults(format) {
       seedUrl: activeSession.seedUrl,
       exportedAt: new Date().toISOString(),
       filter: activeSession.filter,
+      query: activeSession.searchQuery,
       total: rows.length,
       results: rows.map((r) => ({
         url: r.url,
@@ -1253,7 +1821,9 @@ function exportResults(format) {
         status: r.status,
         statusLabel: r.statusLabel,
         category: r.category,
+        scope: r.scope,
         type: r.type,
+        context: r.context,
         sources: r.sources,
         timeMs: r.time,
       })),
@@ -1280,18 +1850,9 @@ function exportResults(format) {
   }
 }
 
-function initExportHandlers() {
-  document.addEventListener("click", (e) => {
-    const btn = e.target.closest?.("button[data-export]");
-    if (!btn) return;
-    exportResults(btn.dataset.export);
-  });
-}
-
-// --- Status Popover Tooltips (tooltip guide) --------------------------------
+// --- Status Popover Tooltips (modern-web-guidance: tooltip) -----------------
 
 function initStatusTooltips() {
-  // Keep aria-expanded synced from the popover's toggle event (does not bubble -> capture phase)
   document.addEventListener(
     "toggle",
     (event) => {
@@ -1306,7 +1867,6 @@ function initStatusTooltips() {
     true
   );
 
-  // Switch toggletips from hint -> auto in beforetoggle where popover="hint" falls back to manual
   if (Object.hasOwn(HTMLElement.prototype, "popover")) {
     const probe = document.createElement("p");
     probe.popover = "hint";
@@ -1329,7 +1889,6 @@ function initStatusTooltips() {
     }
   }
 
-  // Zero-dependency hover/focus fallback when native interestfor is unsupported
   if (!("interestForElement" in HTMLButtonElement.prototype) && Object.hasOwn(HTMLElement.prototype, "popover")) {
     let openTip = null;
     let openTrigger = null;
@@ -1429,8 +1988,7 @@ function registerServiceWorker() {
 }
 
 initValidationSync();
-initTruncationFallback();
+initInteractions();
 initSettingsDialog();
-initExportHandlers();
 initStatusTooltips();
 registerServiceWorker();
