@@ -188,10 +188,6 @@ function extractHtmlReferences(htmlText, pageUrl) {
   return refs;
 }
 
-function isLocalDevHost() {
-  return location.hostname === "127.0.0.1" || location.hostname === "localhost";
-}
-
 function buildFetchUrl(targetUrl, proxyPrefix) {
   if (!proxyPrefix) return targetUrl;
   if (proxyPrefix.endsWith("=") || proxyPrefix.endsWith("?")) {
@@ -236,8 +232,8 @@ class CrawlSession {
     this.emitted = [];
     this.pendingEmit = [];
     this.waiters = [];
-    this.useLocalProxy = !this.config.proxy && isLocalDevHost();
-    this.localProxyChecked = false;
+    this.useSameOriginProxy = !this.config.proxy;
+    this.sameOriginProxyChecked = false;
 
     this.filter = "all";
     this.sortBy = null;
@@ -412,10 +408,11 @@ class CrawlSession {
     const start = performance.now();
     const isSameAppOrigin = new URL(item.url).origin === location.origin;
     const useConfiguredProxy = Boolean(this.config.proxy) && !isSameAppOrigin;
-    const useDirectLocalProxy = !useConfiguredProxy && this.useLocalProxy && this.localProxyChecked && !isSameAppOrigin;
+    const useDirectSameOriginProxy =
+      !useConfiguredProxy && this.useSameOriginProxy && this.sameOriginProxyChecked && !isSameAppOrigin;
     const fetchTarget = useConfiguredProxy
       ? buildFetchUrl(item.url, this.config.proxy)
-      : useDirectLocalProxy
+      : useDirectSameOriginProxy
         ? new URL(`./__proxy?url=${encodeURIComponent(item.url)}`, document.baseURI).href
         : item.url;
     const timed = createTimedSignal(this.controller.signal, REQUEST_TIMEOUT_MS);
@@ -423,18 +420,18 @@ class CrawlSession {
     try {
       const res = await fetch(fetchTarget, {
         method: "GET",
-        mode: useDirectLocalProxy ? "same-origin" : "cors",
+        mode: useDirectSameOriginProxy ? "same-origin" : "cors",
         redirect: "follow",
-        credentials: useDirectLocalProxy ? "same-origin" : "omit",
+        credentials: useDirectSameOriginProxy ? "same-origin" : "omit",
         cache: "no-store",
         signal: timed.signal,
       });
-      return await this.parseResponseResult(item, res, start, useConfiguredProxy || useDirectLocalProxy);
+      return await this.parseResponseResult(item, res, start, useConfiguredProxy || useDirectSameOriginProxy);
     } catch {
       if (this.controller.signal.aborted) return null;
 
-      // On localhost dev server, seamlessly fall back to same-origin ./__proxy?url=
-      if (this.useLocalProxy && !isSameAppOrigin) {
+      // Seamlessly fall back to same-origin ./__proxy (Firebase Hosting rewrite or local dev proxy)
+      if (this.useSameOriginProxy && !isSameAppOrigin) {
         const proxyTimed = createTimedSignal(this.controller.signal, REQUEST_TIMEOUT_MS);
         try {
           const proxyUrl = new URL(`./__proxy?url=${encodeURIComponent(item.url)}`, document.baseURI);
@@ -445,14 +442,14 @@ class CrawlSession {
             signal: proxyTimed.signal,
           });
           if (proxyRes.headers.has("x-proxy-status")) {
-            this.localProxyChecked = true;
+            this.sameOriginProxyChecked = true;
             return await this.parseResponseResult(item, proxyRes, start, true);
           }
-          // Not a proxy-enabled server (e.g. plain static file server)
-          if (!this.localProxyChecked) this.useLocalProxy = false;
+          // Not a proxy-enabled host
+          if (!this.sameOriginProxyChecked) this.useSameOriginProxy = false;
         } catch {
           if (this.controller.signal.aborted) return null;
-          if (!this.localProxyChecked) this.useLocalProxy = false;
+          if (!this.sameOriginProxyChecked) this.useSameOriginProxy = false;
         } finally {
           proxyTimed.cleanup();
         }
