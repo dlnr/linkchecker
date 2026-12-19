@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f6f1ff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0618" media="(prefers-color-scheme: dark)">
+  <title>Link Checker</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./css/style.css">
+  <script src="./js/htmx.min.js" defer></script>
+  <script type="module" src="./js/app.js"></script>
+</head>
+<body>
+  <header>
+    <h1><span>Link</span> Checker</h1>
+    <button
+      type="button"
+      id="settings-trigger"
+      aria-label="Crawl settings"
+      aria-haspopup="dialog"
+      aria-controls="settings-dialog"
+    >
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
+        <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-1.5a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+      </svg>
+    </button>
+  </header>
+
+  <main>
+    <search>
+      <form
+        id="scan-form"
+        hx-post="./api/crawl/start"
+        hx-target="#results-body"
+        hx-swap="innerHTML transition:true"
+        hx-status:422="target:#url-error swap:innerHTML"
+        hx-sync="this:replace"
+      >
+        <label for="target-url" data-sr-only>URL to check</label>
+        <input
+          type="url"
+          id="target-url"
+          name="url"
+          required
+          inputmode="url"
+          autocomplete="url"
+          placeholder="https://example.com"
+          data-error="url-error"
+          aria-invalid="false"
+        >
+        <span id="scan-controls">
+          <button id="scan-submit-btn" type="submit">Scan</button>
+        </span>
+        <p id="url-error" data-error-msg>
+          <span role="img" aria-label="Error">✕</span> Enter a valid URL starting with https:// or http://.
+        </p>
+      </form>
+      <progress id="crawl-progress" aria-label="Crawl progress" hidden></progress>
+    </search>
+
+    <nav id="filter-bar" aria-label="Filter results" hidden></nav>
+
+    <section
+      id="results-region"
+      tabindex="0"
+      role="region"
+      aria-labelledby="results-caption"
+      hidden
+    >
+      <table>
+        <caption id="results-caption" data-sr-only>Discovered URLs</caption>
+        <thead>
+          <tr>
+            <th scope="col">
+              <button
+                type="button"
+                hx-get="./api/crawl/sort?by=url"
+                hx-target="#results-body"
+                hx-swap="innerMorph transition:true"
+              >URL</button>
+            </th>
+            <th scope="col">
+              <button
+                type="button"
+                hx-get="./api/crawl/sort?by=status"
+                hx-target="#results-body"
+                hx-swap="innerMorph transition:true"
+              >Status</button>
+            </th>
+            <th scope="col">
+              <button
+                type="button"
+                hx-get="./api/crawl/sort?by=type"
+                hx-target="#results-body"
+                hx-swap="innerMorph transition:true"
+              >Type</button>
+            </th>
+            <th scope="col">
+              <button
+                type="button"
+                hx-get="./api/crawl/sort?by=source"
+                hx-target="#results-body"
+                hx-swap="innerMorph transition:true"
+              >Source</button>
+            </th>
+            <th scope="col">
+              <button
+                type="button"
+                hx-get="./api/crawl/sort?by=time"
+                hx-target="#results-body"
+                hx-swap="innerMorph transition:true"
+              >Time</button>
+            </th>
+          </tr>
+        </thead>
+        <tbody id="results-body"></tbody>
+      </table>
+    </section>
+
+    <output id="crawl-driver" hidden></output>
+  </main>
+
+  <dialog id="settings-dialog" aria-labelledby="settings-title" closedby="any">
+    <form method="dialog" id="settings-form">
+      <header>
+        <h2 id="settings-title">Settings</h2>
+        <button type="submit" value="cancel" formnovalidate aria-label="Close settings">✕</button>
+      </header>
+      <p>
+        <label for="proxy-url">CORS Proxy Prefix</label>
+        <input
+          type="url"
+          id="proxy-url"
+          name="proxy"
+          inputmode="url"
+          placeholder="https://proxy.example/?url="
+        >
+      </p>
+      <p>
+        <label for="max-urls">Max URLs</label>
+        <input
+          type="number"
+          id="max-urls"
+          name="maxUrls"
+          min="10"
+          max="500"
+          step="10"
+          value="150"
+        >
+      </p>
+      <p>
+        <label for="max-depth">Max Depth</label>
+        <input
+          type="number"
+          id="max-depth"
+          name="maxDepth"
+          min="1"
+          max="8"
+          value="4"
+        >
+      </p>
+      <footer>
+        <button type="submit" value="reset" formnovalidate data-variant="secondary">Reset</button>
+        <button type="submit" value="save">Save</button>
+      </footer>
+    </form>
+  </dialog>
+</body>
+</html>
