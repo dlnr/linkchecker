@@ -354,6 +354,9 @@ class CrawlSession {
     this.searchQuery = "";
     this.sortBy = null;
     this.sortDir = "asc";
+    this.done = new Promise((resolve) => {
+      this._resolveDone = resolve;
+    });
 
     this.enqueue(seedUrl, "Page", 0, null, "Seed URL");
     this.pump();
@@ -402,6 +405,7 @@ class CrawlSession {
     this.pendingEmit.length = 0;
     this.controller.abort();
     this.notifyWaiters();
+    this._resolveDone?.();
   }
 
   notifyWaiters() {
@@ -440,6 +444,7 @@ class CrawlSession {
           this.running = false;
           if (!this.finishedAt) this.finishedAt = performance.now();
           this.notifyWaiters();
+          this._resolveDone?.();
         }
       });
     }
@@ -780,6 +785,7 @@ const ICONS = Object.freeze({
   refresh: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
   stop: `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`,
   search: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`,
+  graph: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M10.8 7.2 7.2 15.8M13.2 7.2l3.6 8.6"/></svg>`,
 });
 
 function renderRecentAuditsSection() {
@@ -838,6 +844,9 @@ function renderHomeView(prefillUrl = "") {
         hx-swap="innerHTML transition:true"
         hx-status:422="target:#url-error swap:innerHTML"
         hx-sync="this:replace"
+        toolname="scan_site"
+        tooldescription="Audit a website URL for broken links, redirects, and link health."
+        toolautosubmit
       >
         <fieldset>
           <label for="target-url">
@@ -855,6 +864,8 @@ function renderHomeView(prefillUrl = "") {
                 placeholder="https://example.com"
                 data-error="url-error"
                 aria-invalid="false"
+                toolparamtitle="Target URL"
+                toolparamdescription="Full http:// or https:// URL of the website to audit"
               >
               <kbd aria-hidden="true">⌘ Enter</kbd>
             </span>
@@ -915,8 +926,23 @@ function renderResultsActions(session) {
       </li>`
     : "";
 
+  const graphItem =
+    !session.isActive && session.emitted.length > 0
+      ? `<li>
+          <button
+            type="button"
+            id="open-graph-btn"
+            data-variant="secondary"
+            data-open-graph
+            commandfor="graph-dialog"
+            command="show-modal"
+          >${ICONS.graph}<span>Graph</span></button>
+        </li>`
+      : "";
+
   return `<menu id="results-actions">
     ${stopItem}
+    ${graphItem}
     <li>
       <button type="button" id="copy-report-btn" data-variant="secondary" data-copy-report>
         ${ICONS.copy}<span>Copy Report</span>
@@ -1308,6 +1334,11 @@ async function handleVirtualRequest(action, requestInit) {
 
     if (activeSession) activeSession.stop();
     activeSession = new CrawlSession(seedUrl, settings);
+    if (onNextCrawlStart) {
+      const notify = onNextCrawlStart;
+      onNextCrawlStart = null;
+      notify(activeSession);
+    }
     upsertRecentAudit({
       url: seedUrl,
       timestamp: Date.now(),
@@ -1977,6 +2008,763 @@ function initStatusTooltips() {
   }
 }
 
+// --- WebMCP Declarative Form Response ---------------------------------------
+
+let onNextCrawlStart = null;
+
+function summarizeAuditForAgent(session) {
+  const summary = { total: session.results.length, healthy: 0, redirects: 0, broken: 0, cors: 0 };
+  const brokenLinks = [];
+  const redirects = [];
+  const corsLinks = [];
+
+  for (const r of session.results) {
+    if (r.category === "ok") {
+      summary.healthy += 1;
+    } else if (r.category === "redirect") {
+      summary.redirects += 1;
+      redirects.push({
+        url: r.url,
+        finalUrl: r.finalUrl,
+        status: r.status,
+        statusLabel: r.statusLabel,
+      });
+    } else if (r.category === "error") {
+      summary.broken += 1;
+      brokenLinks.push({
+        url: r.url,
+        status: r.status,
+        statusLabel: r.statusLabel,
+        sources: r.sources,
+      });
+    } else if (r.category === "cors") {
+      summary.cors += 1;
+      corsLinks.push({ url: r.url, sources: r.sources });
+    }
+  }
+
+  return {
+    seedUrl: session.seedUrl,
+    durationMs: session.elapsedMs,
+    summary,
+    brokenLinks,
+    redirects,
+    ...(corsLinks.length ? { corsLinks } : {}),
+  };
+}
+
+function initWebMcp() {
+  document.addEventListener(
+    "submit",
+    (event) => {
+      if (event.target?.id !== "scan-form") return;
+      if (!event.agentInvoked || typeof event.respondWith !== "function") return;
+
+      const rawUrl = String(new FormData(event.target).get("url") || "").trim();
+      const seedUrl = normalizeUrl(rawUrl);
+      if (!seedUrl) {
+        event.respondWith(
+          Promise.resolve({
+            error: "Enter a full URL including https:// or http:// to begin an audit.",
+          })
+        );
+        return;
+      }
+
+      const resultPromise = new Promise((resolve) => {
+        onNextCrawlStart = (session) => {
+          session.done.then(() => resolve(summarizeAuditForAgent(session)));
+        };
+      });
+      event.respondWith(resultPromise);
+    },
+    true
+  );
+}
+
+// --- Sitemap Graph (Mermaid + Excalidraw) -----------------------------------
+
+const MAX_GRAPH_LEVELS = 3; // Level 0 (root) -> Level 1 (section) -> Level 2 (sub-section / template)
+const MAX_CHILDREN_PER_NODE = 6;
+const MERMAID_CDN = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+
+let mermaidPromise = null;
+let graphRenderSeq = 0;
+
+function loadMermaid() {
+  if (!mermaidPromise) {
+    mermaidPromise = import(MERMAID_CDN)
+      .then((mod) => mod.default || mod)
+      .catch((err) => {
+        mermaidPromise = null;
+        throw err;
+      });
+  }
+  return mermaidPromise;
+}
+
+const TEMPLATE_BY_SEGMENT = Object.freeze({
+  blog: "article",
+  blogs: "article",
+  post: "article",
+  posts: "article",
+  article: "article",
+  articles: "article",
+  artikel: "article",
+  artikelen: "article",
+  news: "article",
+  nieuws: "article",
+  story: "article",
+  stories: "article",
+  verhalen: "article",
+  guide: "article",
+  guides: "article",
+  gids: "article",
+  gidsen: "article",
+  kennisbank: "article",
+  tips: "article",
+  docs: "doc",
+  doc: "doc",
+  help: "doc",
+  faq: "doc",
+  product: "product",
+  products: "product",
+  producten: "product",
+  shop: "product",
+  item: "item",
+  items: "item",
+  category: "category",
+  categories: "category",
+  categorie: "category",
+  tag: "tag",
+  tags: "tag",
+  author: "author",
+  authors: "author",
+  team: "profile",
+});
+
+function inferTemplateName(parentSegment, ancestorSegments = []) {
+  const seg = (parentSegment || "").toLowerCase();
+  if (TEMPLATE_BY_SEGMENT[seg]) return `[${TEMPLATE_BY_SEGMENT[seg]}]`;
+  for (let i = ancestorSegments.length - 1; i >= 0; i -= 1) {
+    const anc = ancestorSegments[i].toLowerCase();
+    if (TEMPLATE_BY_SEGMENT[anc]) return `[${TEMPLATE_BY_SEGMENT[anc]}]`;
+  }
+  if (seg && seg !== "/") {
+    const clean = seg.replace(/\.[^.]+$/, "");
+    return `[${clean}-article]`;
+  }
+  return "[article]";
+}
+
+function looksLikeArticleSlug(segment) {
+  if (!segment) return false;
+  if (/^\d{4}$/.test(segment) || /^\d+$/.test(segment)) return true;
+  if (segment.includes("-") && segment.length >= 10) return true;
+  return false;
+}
+
+function worstCategory(a, b) {
+  const rank = { error: 3, redirect: 2, cors: 1, ok: 0, more: -1, template: -1 };
+  return (rank[b] ?? 0) > (rank[a] ?? 0) ? b : a;
+}
+
+function shortLabel(text, max = 30) {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function selectGraphData(session, scope = "pages") {
+  const pool =
+    scope === "all"
+      ? session.emitted
+      : session.emitted.filter(
+          (r) => r.url === session.seedUrl || (r.scope === "Internal" && r.type === "Page")
+        );
+
+  const seedHost = new URL(session.seedUrl).host;
+  const root = {
+    segment: "/",
+    path: "/",
+    url: session.seedUrl,
+    category: session.emitted.find((r) => r.url === session.seedUrl)?.category || "ok",
+    statusLabel: "",
+    children: new Map(),
+    descendantCount: 0,
+  };
+
+  const ensureChild = (parent, segment, fullPath) => {
+    let child = parent.children.get(segment);
+    if (!child) {
+      child = {
+        segment,
+        path: fullPath,
+        url: null,
+        category: "ok",
+        statusLabel: "",
+        children: new Map(),
+        descendantCount: 0,
+      };
+      parent.children.set(segment, child);
+    }
+    return child;
+  };
+
+  const externalHosts = new Map();
+  const assetGroups = new Map();
+
+  for (const r of pool) {
+    if (r.url === session.seedUrl) {
+      root.category = r.category;
+      root.statusLabel = r.category !== "ok" ? r.statusLabel : "";
+      continue;
+    }
+
+    let parsed;
+    try {
+      parsed = new URL(r.url);
+    } catch {
+      continue;
+    }
+
+    if (r.scope === "External") {
+      const entry = externalHosts.get(parsed.host) || { count: 0, category: "ok", url: r.url };
+      entry.count += 1;
+      entry.category = worstCategory(entry.category, r.category);
+      externalHosts.set(parsed.host, entry);
+      continue;
+    }
+
+    if (scope === "all" && r.type !== "Page") {
+      const entry = assetGroups.get(r.type) || { count: 0, category: "ok" };
+      entry.count += 1;
+      entry.category = worstCategory(entry.category, r.category);
+      assetGroups.set(r.type, entry);
+      continue;
+    }
+
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length === 0) {
+      root.category = worstCategory(root.category, r.category);
+      continue;
+    }
+
+    let curr = root;
+    let builtPath = "";
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      builtPath += `/${seg}`;
+      curr = ensureChild(curr, seg, builtPath);
+      if (i === segments.length - 1) {
+        curr.url = r.url;
+        curr.category = worstCategory(curr.category, r.category);
+        if (r.category !== "ok" && r.statusLabel) curr.statusLabel = r.statusLabel;
+      }
+    }
+  }
+
+  // Count total leaf/url descendants for template summaries
+  const countLeaves = (node) => {
+    if (node.children.size === 0) return node.url ? 1 : 0;
+    let total = node.url ? 1 : 0;
+    for (const child of node.children.values()) {
+      total += countLeaves(child);
+    }
+    node.descendantCount = total - (node.url ? 1 : 0);
+    return total;
+  };
+  countLeaves(root);
+
+  // Convert trie into a clean 3-level tree (depths 0, 1, 2) with template detection & ellipsis
+  const nodes = [];
+  const edges = [];
+  let seq = 0;
+
+  const pushNode = (label, depth, category, url = null) => {
+    const id = `n${seq++}`;
+    nodes.push({ id, label, depth, category, url });
+    return id;
+  };
+
+  const rootLabel = root.statusLabel ? `${seedHost} (${root.statusLabel})` : seedHost;
+  const rootId = pushNode(shortLabel(rootLabel, 34), 0, root.category, root.url);
+
+  const expand = (trieNode, parentId, depth, ancestors) => {
+    if (depth >= MAX_GRAPH_LEVELS) return;
+
+    const entries = [...trieNode.children.values()];
+    if (!entries.length) return;
+
+    // Separate leaf children that look like articles/collection items from sub-sections
+    const leaves = entries.filter((c) => c.children.size === 0);
+    const branches = entries.filter((c) => c.children.size > 0);
+    const slugLeaves = leaves.filter((c) => looksLikeArticleSlug(c.segment));
+    const collapseLeavesAsTemplate =
+      depth >= 1 && (slugLeaves.length >= 2 || (leaves.length >= 3 && depth === MAX_GRAPH_LEVELS - 1));
+
+    const items = [];
+
+    for (const child of branches) {
+      const isLastLevel = depth === MAX_GRAPH_LEVELS - 1;
+      let label = `/${child.segment}`;
+      if (isLastLevel && child.descendantCount > 0) {
+        const tpl = inferTemplateName(child.segment, [...ancestors, child.segment]);
+        label = `/${child.segment}/${tpl} (${child.descendantCount})`;
+      } else if (child.statusLabel) {
+        label = `${label} (${child.statusLabel})`;
+      }
+      items.push({
+        label: shortLabel(label, 34),
+        category: child.category,
+        url: child.url,
+        trieNode: isLastLevel ? null : child,
+        nextAncestors: [...ancestors, child.segment],
+      });
+    }
+
+    if (collapseLeavesAsTemplate) {
+      const tpl = inferTemplateName(trieNode.segment, ancestors);
+      let cat = "ok";
+      for (const l of leaves) cat = worstCategory(cat, l.category);
+      items.push({
+        label: `${tpl} (${leaves.length})`,
+        category: cat === "error" || cat === "redirect" ? cat : "template",
+        url: null,
+        trieNode: null,
+      });
+    } else {
+      for (const leaf of leaves) {
+        let label = `/${leaf.segment}`;
+        if (leaf.statusLabel) label = `${label} (${leaf.statusLabel})`;
+        items.push({
+          label: shortLabel(label, 34),
+          category: leaf.category,
+          url: leaf.url,
+          trieNode: null,
+        });
+      }
+    }
+
+    // Abbreviate wide levels with a single ellipsis node
+    const visible =
+      items.length > MAX_CHILDREN_PER_NODE + 1 ? items.slice(0, MAX_CHILDREN_PER_NODE) : items;
+    const hiddenCount = items.length - visible.length;
+
+    for (const item of visible) {
+      const childId = pushNode(item.label, depth, item.category, item.url);
+      edges.push([parentId, childId]);
+      if (item.trieNode) {
+        expand(item.trieNode, childId, depth + 1, item.nextAncestors);
+      }
+    }
+
+    if (hiddenCount > 0) {
+      const moreId = pushNode(`… (+${hiddenCount} more)`, depth, "more", null);
+      edges.push([parentId, moreId]);
+    }
+  };
+
+  expand(root, rootId, 1, []);
+
+  // In "all" scope, add compact grouped branches at Level 1 for Assets and External hosts
+  if (scope === "all") {
+    if (assetGroups.size > 0) {
+      const totalAssets = [...assetGroups.values()].reduce((s, v) => s + v.count, 0);
+      const assetsId = pushNode(`Assets (${totalAssets})`, 1, "cors", null);
+      edges.push([rootId, assetsId]);
+      const sortedAssets = [...assetGroups.entries()].sort((a, b) => b[1].count - a[1].count);
+      const vis = sortedAssets.slice(0, MAX_CHILDREN_PER_NODE);
+      for (const [type, info] of vis) {
+        const id = pushNode(`${type} (${info.count})`, 2, info.category, null);
+        edges.push([assetsId, id]);
+      }
+      if (sortedAssets.length > vis.length) {
+        const moreId = pushNode(`… (+${sortedAssets.length - vis.length} more)`, 2, "more", null);
+        edges.push([assetsId, moreId]);
+      }
+    }
+
+    if (externalHosts.size > 0) {
+      const totalExt = [...externalHosts.values()].reduce((s, v) => s + v.count, 0);
+      const extId = pushNode(`External (${totalExt})`, 1, "cors", null);
+      edges.push([rootId, extId]);
+      const sortedExt = [...externalHosts.entries()].sort((a, b) => b[1].count - a[1].count);
+      const vis = sortedExt.slice(0, MAX_CHILDREN_PER_NODE);
+      for (const [host, info] of vis) {
+        const id = pushNode(shortLabel(`${host} (${info.count})`, 30), 2, info.category, info.url);
+        edges.push([extId, id]);
+      }
+      if (sortedExt.length > vis.length) {
+        const moreId = pushNode(`… (+${sortedExt.length - vis.length} more)`, 2, "more", null);
+        edges.push([extId, moreId]);
+      }
+    }
+  }
+
+  return {
+    seedUrl: session.seedUrl,
+    nodes,
+    edges,
+    totalInScope: pool.length,
+    truncated: pool.length > nodes.length,
+  };
+}
+
+function sanitizeMermaidLabel(text) {
+  return String(text)
+    .replaceAll('"', "'")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("\n", " ");
+}
+
+function buildMermaidSitemap(graphData) {
+  const lines = ["flowchart TD"];
+
+  for (const node of graphData.nodes) {
+    lines.push(`  ${node.id}["${sanitizeMermaidLabel(node.label)}"]:::${node.category}`);
+  }
+  for (const [from, to] of graphData.edges) {
+    lines.push(`  ${from} --> ${to}`);
+  }
+
+  lines.push(
+    "  linkStyle default stroke-width:1px",
+    "  classDef ok fill:#123828,stroke:#34d399,stroke-width:1px,color:#ecfdf5",
+    "  classDef redirect fill:#3b2b10,stroke:#fbbf24,stroke-width:1px,color:#fffbeb",
+    "  classDef error fill:#3f151d,stroke:#f87171,stroke-width:1px,color:#fef2f2",
+    "  classDef cors fill:#1e293b,stroke:#94a3b8,stroke-width:1px,color:#f1f5f9",
+    "  classDef template fill:#1e1b4b,stroke:#818cf8,stroke-width:1px,stroke-dasharray:4 2,color:#e0e7ff",
+    "  classDef more fill:transparent,stroke:#94a3b8,stroke-width:1px,stroke-dasharray:4 4,color:#94a3b8"
+  );
+  return `${lines.join("\n")}\n`;
+}
+
+function buildExcalidrawScene(graphData) {
+  const palette = {
+    ok: { stroke: "#2f9e44", bg: "#ebfbee" },
+    redirect: { stroke: "#e67700", bg: "#fff9db" },
+    error: { stroke: "#e03131", bg: "#fff5f5" },
+    cors: { stroke: "#495057", bg: "#f1f3f5" },
+    template: { stroke: "#5c7cfa", bg: "#edf2ff" },
+    more: { stroke: "#868e96", bg: "transparent" },
+  };
+
+  const BOX_W = 220;
+  const BOX_H = 52;
+  const GAP_X = 36;
+  const GAP_Y = 92;
+
+  const nodeById = new Map(graphData.nodes.map((n) => [n.id, n]));
+  const childrenById = new Map(graphData.nodes.map((n) => [n.id, []]));
+  for (const [from, to] of graphData.edges) {
+    childrenById.get(from)?.push(to);
+  }
+
+  // Recursive subtree layout: each parent sits centered above its own children so arrows never cross boxes
+  const spanWidth = new Map();
+  const measure = (id) => {
+    const kids = childrenById.get(id) || [];
+    if (!kids.length) {
+      spanWidth.set(id, BOX_W);
+      return BOX_W;
+    }
+    const total = kids.reduce((sum, cid) => sum + measure(cid), 0) + (kids.length - 1) * GAP_X;
+    const width = Math.max(BOX_W, total);
+    spanWidth.set(id, width);
+    return width;
+  };
+
+  const positions = new Map();
+  const place = (id, leftX, depth) => {
+    const width = spanWidth.get(id) || BOX_W;
+    const x = leftX + (width - BOX_W) / 2;
+    const y = depth * (BOX_H + GAP_Y);
+    positions.set(id, { x, y });
+
+    const kids = childrenById.get(id) || [];
+    if (!kids.length) return;
+    const kidsTotal = kids.reduce((s, cid) => s + (spanWidth.get(cid) || BOX_W), 0) + (kids.length - 1) * GAP_X;
+    let cursor = leftX + (width - kidsTotal) / 2;
+    for (const cid of kids) {
+      place(cid, cursor, depth + 1);
+      cursor += (spanWidth.get(cid) || BOX_W) + GAP_X;
+    }
+  };
+
+  if (graphData.nodes.length) {
+    const rootId = graphData.nodes[0].id;
+    const rootSpan = measure(rootId);
+    place(rootId, -rootSpan / 2, 0);
+  }
+
+  const elements = [];
+  const rectById = new Map();
+  let seed = 1001;
+  const now = Date.now();
+
+  const baseProps = (id, type, x, y, width, height) => ({
+    id,
+    type,
+    x,
+    y,
+    width,
+    height,
+    angle: 0,
+    strokeWidth: 1,
+    strokeStyle: "solid",
+    roughness: 0,
+    opacity: 100,
+    groupIds: [],
+    frameId: null,
+    seed: seed++,
+    version: 1,
+    versionNonce: seed++,
+    isDeleted: false,
+    updated: now,
+    link: null,
+    locked: false,
+  });
+
+  for (const node of graphData.nodes) {
+    const pos = positions.get(node.id);
+    if (!pos) continue;
+    const colors = palette[node.category] || palette.cors;
+    const rectId = `rect-${node.id}`;
+    const textId = `text-${node.id}`;
+    const isDashed = node.category === "more" || node.category === "template";
+
+    const rect = {
+      ...baseProps(rectId, "rectangle", pos.x, pos.y, BOX_W, BOX_H),
+      strokeColor: colors.stroke,
+      backgroundColor: colors.bg,
+      strokeStyle: isDashed ? "dashed" : "solid",
+      fillStyle: "solid",
+      roundness: { type: 3 },
+      boundElements: [{ id: textId, type: "text" }],
+      link: node.url,
+    };
+    const text = {
+      ...baseProps(textId, "text", pos.x + 10, pos.y + 16, BOX_W - 20, 22),
+      strokeColor: "#1e1e1e",
+      backgroundColor: "transparent",
+      fillStyle: "solid",
+      roundness: null,
+      boundElements: null,
+      text: node.label,
+      fontSize: 15,
+      fontFamily: 2,
+      textAlign: "center",
+      verticalAlign: "middle",
+      containerId: rectId,
+      originalText: node.label,
+      autoResize: true,
+      lineHeight: 1.25,
+    };
+
+    elements.push(rect, text);
+    rectById.set(node.id, rect);
+  }
+
+  graphData.edges.forEach(([fromId, toId], idx) => {
+    const src = rectById.get(fromId);
+    const dst = rectById.get(toId);
+    if (!src || !dst) return;
+
+    const arrowId = `arrow-${idx}`;
+    const startX = src.x + src.width / 2;
+    const startY = src.y + src.height;
+    const endX = dst.x + dst.width / 2;
+    const endY = dst.y;
+    const dx = endX - startX;
+    const dy = endY - startY;
+
+    elements.push({
+      ...baseProps(arrowId, "arrow", startX, startY, Math.abs(dx), Math.abs(dy)),
+      strokeColor: "#64748b",
+      backgroundColor: "transparent",
+      fillStyle: "solid",
+      roundness: { type: 2 },
+      boundElements: null,
+      points: [
+        [0, 0],
+        [dx, dy],
+      ],
+      lastCommittedPoint: null,
+      startBinding: { elementId: src.id, focus: 0, gap: 4 },
+      endBinding: { elementId: dst.id, focus: 0, gap: 4 },
+      startArrowhead: null,
+      endArrowhead: "arrow",
+      elbowed: false,
+    });
+    src.boundElements.push({ id: arrowId, type: "arrow" });
+    dst.boundElements.push({ id: arrowId, type: "arrow" });
+  });
+
+  return {
+    type: "excalidraw",
+    version: 2,
+    source: location.origin,
+    elements,
+    appState: {
+      gridSize: null,
+      viewBackgroundColor: "#ffffff",
+    },
+    files: {},
+  };
+}
+
+function initGraphDialog() {
+  const dialog = document.getElementById("graph-dialog");
+  const metaEl = document.getElementById("graph-meta");
+  const stageEl = document.getElementById("graph-stage");
+  const sourceEl = document.getElementById("graph-source");
+  const sourceCodeEl = sourceEl?.querySelector("code");
+  const copyBtn = document.getElementById("graph-copy-mmd");
+  const downloadMmdBtn = document.getElementById("graph-download-mmd");
+  const downloadExcalidrawBtn = document.getElementById("graph-download-excalidraw");
+  if (!dialog || !stageEl || !sourceEl || !sourceCodeEl) return;
+
+  const state = {
+    scope: "pages",
+    view: "diagram",
+    lastData: null,
+    lastMermaid: "",
+  };
+
+  const syncPressed = () => {
+    for (const btn of dialog.querySelectorAll("[data-graph-scope]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.graphScope === state.scope));
+    }
+    for (const btn of dialog.querySelectorAll("[data-graph-view]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.graphView === state.view));
+    }
+  };
+
+  const renderGraph = async () => {
+    if (!activeSession || activeSession.emitted.length === 0) return;
+
+    const data = selectGraphData(activeSession, state.scope);
+    const mmd = buildMermaidSitemap(data);
+    state.lastData = data;
+    state.lastMermaid = mmd;
+
+    if (metaEl) {
+      metaEl.textContent = `${data.nodes.length} node${data.nodes.length === 1 ? "" : "s"} · ${data.totalInScope} URL${data.totalInScope === 1 ? "" : "s"} in scope · 3 levels`;
+    }
+
+    sourceCodeEl.textContent = mmd;
+    const showSource = state.view === "source";
+    stageEl.hidden = showSource;
+    sourceEl.hidden = !showSource;
+    if (showSource) return;
+
+    if (data.nodes.length === 0) {
+      stageEl.innerHTML = `<p>No matching URLs for this scope. Switch to All links &amp; assets.</p>`;
+      return;
+    }
+
+    const seq = ++graphRenderSeq;
+    stageEl.innerHTML = `<p>Rendering sitemap graph…</p>`;
+
+    try {
+      const mermaid = await loadMermaid();
+      if (seq !== graphRenderSeq) return;
+      const isDark = window.matchMedia?.("(prefers-color-scheme: dark)")?.matches;
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: isDark ? "dark" : "neutral",
+        look: "classic",
+        flowchart: { htmlLabels: false, curve: "basis" },
+      });
+      const { svg } = await mermaid.render(`sitemap-graph-${seq}`, mmd);
+      if (seq !== graphRenderSeq) return;
+      stageEl.innerHTML = svg;
+    } catch {
+      if (seq !== graphRenderSeq) return;
+      stageEl.innerHTML = `<p>Could not load Mermaid renderer (offline or blocked). Switch to Mermaid source or download .excalidraw below.</p>`;
+    }
+  };
+
+  document.addEventListener("click", (e) => {
+    if (e.target.closest?.("[data-open-graph]")) {
+      syncPressed();
+      renderGraph();
+      queueMicrotask(() => {
+        if (!dialog.open) dialog.showModal();
+      });
+      return;
+    }
+
+    if (e.target.closest?.("[data-close-graph]")) {
+      if (dialog.open) dialog.close();
+    }
+  });
+
+  dialog.addEventListener("click", (e) => {
+    const scopeBtn = e.target.closest?.("[data-graph-scope]");
+    if (scopeBtn) {
+      state.scope = scopeBtn.dataset.graphScope;
+      syncPressed();
+      renderGraph();
+      return;
+    }
+
+    const viewBtn = e.target.closest?.("[data-graph-view]");
+    if (viewBtn) {
+      state.view = viewBtn.dataset.graphView;
+      syncPressed();
+      renderGraph();
+    }
+  });
+
+  // Fallback light-dismiss for browsers without closedby="any" (modern-web-guidance: dialog)
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const outside = (e) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (e) => {
+      pressedOutside = outside(e);
+    });
+    dialog.addEventListener("pointerup", (e) => {
+      if (pressedOutside && outside(e)) dialog.close();
+    });
+  }
+
+  copyBtn?.addEventListener("click", async () => {
+    if (!state.lastMermaid) return;
+    const prev = copyBtn.textContent;
+    try {
+      await navigator.clipboard.writeText(state.lastMermaid);
+      copyBtn.textContent = "Copied!";
+    } catch {
+      copyBtn.textContent = "Copy failed";
+    }
+    setTimeout(() => {
+      copyBtn.textContent = prev;
+    }, 1800);
+  });
+
+  downloadMmdBtn?.addEventListener("click", () => {
+    if (!activeSession || !state.lastMermaid) return;
+    const slug = exportSlug(activeSession.seedUrl);
+    triggerDownload(`${slug}-sitemap.mmd`, state.lastMermaid, "text/plain;charset=utf-8");
+  });
+
+  downloadExcalidrawBtn?.addEventListener("click", () => {
+    if (!activeSession || !state.lastData) return;
+    const slug = exportSlug(activeSession.seedUrl);
+    const scene = buildExcalidrawScene(state.lastData);
+    triggerDownload(
+      `${slug}-sitemap.excalidraw`,
+      `${JSON.stringify(scene, null, 2)}\n`,
+      "application/json;charset=utf-8"
+    );
+  });
+}
+
 // --- PWA Service Worker -----------------------------------------------------
 
 function registerServiceWorker() {
@@ -1989,6 +2777,8 @@ function registerServiceWorker() {
 
 initValidationSync();
 initInteractions();
+initWebMcp();
 initSettingsDialog();
+initGraphDialog();
 initStatusTooltips();
 registerServiceWorker();

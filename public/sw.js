@@ -1,4 +1,4 @@
-const CACHE_NAME = "link-checker-v4";
+const CACHE_NAME = "link-checker-v8";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -6,9 +6,13 @@ const APP_SHELL = [
   "./js/htmx.min.js",
   "./js/app.js",
   "./manifest.webmanifest",
+  "./favicon.ico",
   "./icons/icon.svg",
+  "./icons/apple-touch-icon.png",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
+  "./icons/icon-maskable-192.png",
+  "./icons/icon-maskable-512.png",
 ];
 
 self.addEventListener("install", (event) => {

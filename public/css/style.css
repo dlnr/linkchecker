@@ -455,15 +455,11 @@
       gap: var(--gutter-sm);
       color: var(--on-surface);
 
-      & > span {
+      & > img {
         inline-size: 32px;
         block-size: 32px;
         border-radius: var(--radius-md);
-        background: var(--secondary-container);
-        color: var(--on-secondary-container);
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
+        display: block;
         flex-shrink: 0;
       }
 
@@ -1291,6 +1287,16 @@
     }
   }
 
+  /* Prevent background page scroll under modal dialogs (modern-web-guidance) */
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
   /* Native Settings Modal Dialog */
   dialog#settings-dialog {
     margin: auto;
@@ -1353,6 +1359,160 @@
 
       & > footer {
         display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: var(--gutter-sm);
+        padding-block-start: var(--gutter-sm);
+        border-block-start: 1px solid var(--outline-variant);
+      }
+    }
+  }
+
+  /* Sitemap Graph Modal Dialog */
+  dialog#graph-dialog {
+    margin: auto;
+    inline-size: min(1040px, calc(100vw - 32px));
+    max-block-size: calc(100dvh - 32px);
+    border: 1px solid var(--outline-variant);
+    border-radius: var(--radius-lg);
+    background: var(--surface-container-lowest);
+    color: var(--on-surface);
+    box-shadow: var(--shadow-dialog);
+
+    &::backdrop {
+      background: rgb(6 6 14 / 72%);
+      backdrop-filter: blur(4px);
+    }
+
+    & > section {
+      display: flex;
+      flex-direction: column;
+      gap: var(--gutter-md);
+      padding: var(--gutter-lg);
+      max-block-size: calc(100dvh - 32px);
+
+      & > header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: var(--gutter-md);
+        padding-block-end: var(--gutter-sm);
+        border-block-end: 1px solid var(--outline-variant);
+
+        & small {
+          display: block;
+          margin-block-start: 2px;
+          font: var(--text-label-sm);
+          color: var(--on-surface-variant);
+        }
+
+        & > button {
+          inline-size: 32px;
+          block-size: 32px;
+          min-block-size: 32px;
+          padding: 0;
+          border: 0;
+          background: transparent;
+          color: var(--on-surface-variant);
+
+          &:hover {
+            color: var(--on-surface);
+            background: var(--surface-container-low);
+          }
+        }
+      }
+
+      & > nav {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--gutter-md);
+
+        & > fieldset[data-segmented] {
+          display: inline-flex;
+          align-items: center;
+          gap: var(--gutter-xs);
+          border: 0;
+          padding: 0;
+          margin: 0;
+
+          & > legend {
+            position: absolute;
+            inline-size: 1px;
+            block-size: 1px;
+            overflow: hidden;
+            clip-path: inset(50%);
+          }
+
+          & > button {
+            min-block-size: 32px;
+            padding: 4px var(--gutter-sm);
+            font: var(--text-label-sm);
+            color: var(--on-surface-variant);
+
+            &[aria-pressed="true"] {
+              background: var(--surface-variant);
+              border-color: var(--primary);
+              color: var(--primary);
+            }
+          }
+        }
+      }
+
+      & > figure#graph-stage {
+        flex: 1 1 auto;
+        min-block-size: 320px;
+        max-block-size: 62dvh;
+        overflow: auto;
+        margin: 0;
+        padding: var(--gutter-md);
+        border: 1px solid var(--outline-variant);
+        border-radius: var(--radius-md);
+        background: var(--surface-container-low);
+        display: grid;
+        place-items: safe center;
+
+        &[hidden] {
+          display: none;
+        }
+
+        & svg {
+          max-inline-size: 100%;
+          block-size: auto;
+
+          & path,
+          & line,
+          & rect,
+          & polygon {
+            stroke-width: 1px !important;
+          }
+        }
+
+        & > p {
+          font: var(--text-body-md);
+          color: var(--on-surface-variant);
+          text-align: center;
+        }
+      }
+
+      & > pre#graph-source {
+        flex: 1 1 auto;
+        min-block-size: 320px;
+        max-block-size: 62dvh;
+        overflow: auto;
+        margin: 0;
+        padding: var(--gutter-md);
+        border: 1px solid var(--outline-variant);
+        border-radius: var(--radius-md);
+        background: var(--surface-container-low);
+        font: var(--text-mono-sm);
+        color: var(--on-surface);
+        white-space: pre;
+      }
+
+      & > footer {
+        display: flex;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: flex-end;
         gap: var(--gutter-sm);
