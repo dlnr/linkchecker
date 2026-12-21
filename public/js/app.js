@@ -2417,7 +2417,7 @@ function sanitizeMermaidLabel(text) {
     .replaceAll("\n", " ");
 }
 
-function buildMermaidSitemap(graphData) {
+function buildMermaidSitemap(graphData, isDark = true) {
   const lines = ["flowchart TD"];
 
   for (const node of graphData.nodes) {
@@ -2427,15 +2427,26 @@ function buildMermaidSitemap(graphData) {
     lines.push(`  ${from} --> ${to}`);
   }
 
-  lines.push(
-    "  linkStyle default stroke-width:1px",
-    "  classDef ok fill:#123828,stroke:#34d399,stroke-width:1px,color:#ecfdf5",
-    "  classDef redirect fill:#3b2b10,stroke:#fbbf24,stroke-width:1px,color:#fffbeb",
-    "  classDef error fill:#3f151d,stroke:#f87171,stroke-width:1px,color:#fef2f2",
-    "  classDef cors fill:#1e293b,stroke:#94a3b8,stroke-width:1px,color:#f1f5f9",
-    "  classDef template fill:#1e1b4b,stroke:#818cf8,stroke-width:1px,stroke-dasharray:4 2,color:#e0e7ff",
-    "  classDef more fill:transparent,stroke:#94a3b8,stroke-width:1px,stroke-dasharray:4 4,color:#94a3b8"
-  );
+  lines.push("  linkStyle default stroke-width:1px");
+  if (isDark) {
+    lines.push(
+      "  classDef ok fill:#123828,stroke:#34d399,stroke-width:1px,color:#ecfdf5",
+      "  classDef redirect fill:#3b2b10,stroke:#fbbf24,stroke-width:1px,color:#fffbeb",
+      "  classDef error fill:#3f151d,stroke:#f87171,stroke-width:1px,color:#fef2f2",
+      "  classDef cors fill:#1e293b,stroke:#94a3b8,stroke-width:1px,color:#f1f5f9",
+      "  classDef template fill:#1e1b4b,stroke:#818cf8,stroke-width:1px,stroke-dasharray:4 2,color:#e0e7ff",
+      "  classDef more fill:transparent,stroke:#94a3b8,stroke-width:1px,stroke-dasharray:4 4,color:#94a3b8"
+    );
+  } else {
+    lines.push(
+      "  classDef ok fill:#d1fae5,stroke:#047857,stroke-width:1px,color:#065f46",
+      "  classDef redirect fill:#fef3c7,stroke:#b45309,stroke-width:1px,color:#78350f",
+      "  classDef error fill:#ffdad6,stroke:#ba1a1a,stroke-width:1px,color:#93000a",
+      "  classDef cors fill:#efeeeb,stroke:#707974,stroke-width:1px,color:#1a1c1a",
+      "  classDef template fill:#e8eaf6,stroke:#5c6bc0,stroke-width:1px,stroke-dasharray:4 2,color:#1a237e",
+      "  classDef more fill:transparent,stroke:#707974,stroke-width:1px,stroke-dasharray:4 4,color:#404945"
+    );
+  }
   return `${lines.join("\n")}\n`;
 }
 
@@ -2640,11 +2651,14 @@ function initGraphDialog() {
     }
   };
 
+  const darkSchemeQuery = window.matchMedia?.("(prefers-color-scheme: dark)");
+
   const renderGraph = async () => {
     if (!activeSession || activeSession.emitted.length === 0) return;
 
+    const isDark = Boolean(darkSchemeQuery?.matches);
     const data = selectGraphData(activeSession, state.scope);
-    const mmd = buildMermaidSitemap(data);
+    const mmd = buildMermaidSitemap(data, isDark);
     state.lastData = data;
     state.lastMermaid = mmd;
 
@@ -2669,7 +2683,6 @@ function initGraphDialog() {
     try {
       const mermaid = await loadMermaid();
       if (seq !== graphRenderSeq) return;
-      const isDark = window.matchMedia?.("(prefers-color-scheme: dark)")?.matches;
       mermaid.initialize({
         startOnLoad: false,
         securityLevel: "strict",
@@ -2685,6 +2698,10 @@ function initGraphDialog() {
       stageEl.innerHTML = `<p>Could not load Mermaid renderer (offline or blocked). Switch to Mermaid source or download .excalidraw below.</p>`;
     }
   };
+
+  darkSchemeQuery?.addEventListener?.("change", () => {
+    if (dialog.open) renderGraph();
+  });
 
   document.addEventListener("click", (e) => {
     if (e.target.closest?.("[data-open-graph]")) {
