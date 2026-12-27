@@ -156,7 +156,8 @@
 
 @layer base {
   html {
-    min-block-size: 100%;
+    block-size: 100dvb;
+    container: viewport / size;
     background-color: var(--surface);
     color: var(--on-surface);
     font: var(--text-body-md);
@@ -450,6 +451,7 @@
 
   /* Main Workspace — always anchored at the top, never vertically centered */
   main#workspace {
+    container: workspace / inline-size;
     flex: 1;
     inline-size: 100%;
     max-inline-size: var(--container-max);
@@ -1072,12 +1074,23 @@
 
   /* Responsive Results Table (Desktop Table -> Mobile Stacked Cards via @container) */
   #results-region {
-    container-type: inline-size;
     border: 1px solid var(--outline-variant);
     border-radius: var(--radius-lg);
     background: var(--surface-container-lowest);
-    overflow: auto;
-    max-block-size: min(640px, 70dvh);
+    overflow: visible;
+    max-block-size: none;
+
+    /* Only turn the results table into an inner scroll container when both
+       the workspace is wide enough for the table layout AND the viewport has
+       enough vertical space to scroll comfortably. */
+    @container workspace (inline-size >= 640px) {
+      @container viewport (block-size >= 720px) {
+        overflow: auto;
+        max-block-size: min(640px, 70dvb);
+        overscroll-behavior: contain;
+        scrollbar-gutter: stable;
+      }
+    }
 
     & table {
       inline-size: 100%;
@@ -1091,6 +1104,16 @@
       inset-block-start: 0;
       z-index: 2;
       background: var(--surface-container-low);
+
+      & tr:first-child {
+        & th:first-child {
+          border-start-start-radius: calc(var(--radius-lg) - 1px);
+        }
+
+        & th:last-child {
+          border-start-end-radius: calc(var(--radius-lg) - 1px);
+        }
+      }
 
       & th {
         border-block-end: 1px solid var(--outline-variant);
@@ -1232,12 +1255,10 @@
     }
 
     /* Mobile stacked card layout via @container query (matches Stitch Scan Results Mobile) */
-    @container (width < 640px) {
+    @container workspace (inline-size < 640px) {
       border: 0;
       border-radius: 0;
       background: transparent;
-      max-block-size: none;
-      overflow: visible;
 
       & table,
       & tbody {
