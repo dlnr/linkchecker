@@ -4,7 +4,8 @@ import { onRequest } from "firebase-functions/v2/https";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
-const MAX_REDIRECTS = 6;
+const MAX_REDIRECTS = 10;
+const MAX_HEADER_BYTES = 3800;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 const ALLOWED_ORIGINS = new Set([
@@ -107,11 +108,61 @@ async function assertPublicTarget(rawUrl) {
   }
 }
 
+function stripHash(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    return u.href;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function serializeHeaderJson(hops) {
+  const encode = (list) =>
+    JSON.stringify(list).replace(/[\u007f-\uffff]/g, (ch) =>
+      `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`
+    );
+
+  let encoded = encode(hops);
+  if (encoded.length <= MAX_HEADER_BYTES) return encoded;
+
+  // Preserve first and last hops, trimming middle hops if needed to stay within header limits.
+  if (hops.length > 2) {
+    const first = hops[0];
+    const last = hops[hops.length - 1];
+    const middle = hops.slice(1, -1);
+    while (middle.length > 0) {
+      middle.pop();
+      const candidate = [
+        first,
+        ...middle,
+        { url: "...", status: null, durationMs: 0, truncated: true },
+        last,
+      ];
+      encoded = encode(candidate);
+      if (encoded.length <= MAX_HEADER_BYTES) return encoded;
+    }
+    encoded = encode([first, { url: "...", status: null, durationMs: 0, truncated: true }, last]);
+    if (encoded.length <= MAX_HEADER_BYTES) return encoded;
+  }
+
+  // Final fallback: truncate long URLs.
+  const compact = hops.slice(0, 2).map((h) => ({
+    ...h,
+    url: typeof h.url === "string" && h.url.length > 512 ? `${h.url.slice(0, 509)}...` : h.url,
+  }));
+  return encode(compact).slice(0, MAX_HEADER_BYTES);
+}
+
 async function fetchWithSafeRedirects(initialUrl) {
   const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   let currentUrl = initialUrl;
+  const hops = [];
+  const visited = new Set([stripHash(initialUrl.href)]);
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const hopStart = performance.now();
     const response = await fetch(currentUrl.href, {
       method: "GET",
       redirect: "manual",
@@ -121,32 +172,47 @@ async function fetchWithSafeRedirects(initialUrl) {
         Accept: "text/html,application/xhtml+xml,text/css,*/*;q=0.8",
       },
     });
+    const durationMs = Math.max(1, Math.round(performance.now() - hopStart));
 
     if (!REDIRECT_STATUSES.has(response.status)) {
-      return { response, finalUrl: currentUrl.href };
+      hops.push({ url: currentUrl.href, status: response.status, durationMs });
+      return { response, finalUrl: currentUrl.href, hops, isLoop: false };
     }
 
     const location = response.headers.get("location");
     response.body?.cancel?.().catch(() => {});
-    if (!location || hop === MAX_REDIRECTS) {
-      return { response, finalUrl: currentUrl.href };
+
+    let resolved = null;
+    if (location) {
+      try {
+        resolved = new URL(location, currentUrl).href;
+      } catch {
+        hops.push({ url: currentUrl.href, status: response.status, durationMs });
+        return { blocked: true, hops };
+      }
     }
 
-    let resolved;
-    try {
-      resolved = new URL(location, currentUrl).href;
-    } catch {
-      return { blocked: true };
+    hops.push({ url: currentUrl.href, status: response.status, durationMs });
+
+    if (!location) {
+      return { response, finalUrl: currentUrl.href, hops, isLoop: false };
+    }
+
+    const nextKey = stripHash(resolved);
+    if (visited.has(nextKey) || hop === MAX_REDIRECTS) {
+      hops.push({ url: resolved, status: null, durationMs: 0, loop: true });
+      return { response, finalUrl: resolved, hops, isLoop: true };
     }
 
     const safeNext = await assertPublicTarget(resolved);
     if (!safeNext) {
-      return { blocked: true };
+      return { blocked: true, hops };
     }
+    visited.add(nextKey);
     currentUrl = safeNext;
   }
 
-  return { blocked: true };
+  return { blocked: true, hops };
 }
 
 async function readLimitedBody(response, limitBytes) {
@@ -207,7 +273,17 @@ export const proxy = onRequest(
         return;
       }
 
-      const { response: upstream, finalUrl } = result;
+      const { response: upstream, finalUrl, hops, isLoop } = result;
+      if (isLoop) {
+        res.set("Content-Type", "text/plain; charset=utf-8");
+        res.set("X-Proxy-Status", String(upstream.status));
+        res.set("X-Proxy-Final-URL", finalUrl);
+        res.set("X-Proxy-Redirect-Chain", serializeHeaderJson(hops));
+        res.set("X-Proxy-Redirect-Loop", "true");
+        res.status(200).send("");
+        return;
+      }
+
       const contentType = upstream.headers.get("content-type") || "application/octet-stream";
       const isParseableText = /text\/html|application\/xhtml\+xml|text\/css/i.test(contentType);
 
@@ -221,6 +297,9 @@ export const proxy = onRequest(
       res.set("Content-Type", contentType);
       res.set("X-Proxy-Status", String(upstream.status));
       res.set("X-Proxy-Final-URL", finalUrl);
+      if (hops.length > 1) {
+        res.set("X-Proxy-Redirect-Chain", serializeHeaderJson(hops));
+      }
       res.status(200).send(body);
     } catch {
       res.set("Content-Type", "text/plain; charset=utf-8");

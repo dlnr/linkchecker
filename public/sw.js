@@ -1,9 +1,12 @@
-const CACHE_NAME = "link-checker-v9";
+const CACHE_NAME = "link-checker-v11";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./css/style.css",
   "./js/htmx.min.js",
+  "./js/parse.js",
+  "./js/har.js",
+  "./js/bridge.js",
   "./js/app.js",
   "./manifest.webmanifest",
   "./favicon.ico",

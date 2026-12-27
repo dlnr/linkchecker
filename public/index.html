@@ -31,6 +31,18 @@
 
       <button
         type="button"
+        id="session-mode-trigger"
+        commandfor="bridge-dialog"
+        command="show-modal"
+        data-session-mode="direct"
+        aria-label="Session mode: Direct Browser. Open companion bridge settings."
+      >
+        <span data-status-dot aria-hidden="true"></span>
+        <span id="session-mode-label">Direct Browser</span>
+      </button>
+
+      <button
+        type="button"
         id="settings-trigger"
         commandfor="settings-dialog"
         command="show-modal"
@@ -102,6 +114,20 @@
             <span role="img" aria-label="Error">✕</span> Enter a full URL including https:// or http:// to begin an audit.
           </p>
         </form>
+
+        <section class="har-intake" aria-label="HAR file audit">
+          <label for="har-file-input" id="har-dropzone" class="har-dropzone">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+            <strong>Audit from HAR file</strong>
+            <small>Drop a .har file or click to browse · DevTools → Network → Export HAR</small>
+            <input type="file" id="har-file-input" accept=".har,application/json">
+          </label>
+          <p id="har-error" data-error-msg role="alert"></p>
+        </section>
       </article>
     </search>
 
@@ -216,6 +242,49 @@
         <button type="button" id="graph-copy-mmd" data-variant="secondary">Copy Mermaid</button>
         <button type="button" id="graph-download-mmd" data-variant="secondary">Download .mmd</button>
         <button type="button" id="graph-download-excalidraw" data-variant="primary">Download .excalidraw</button>
+      </footer>
+    </section>
+  </dialog>
+
+  <dialog id="bridge-dialog" aria-labelledby="bridge-title" closedby="any">
+    <section>
+      <header>
+        <h2 id="bridge-title">Session Mode &amp; Bridge</h2>
+        <button type="button" commandfor="bridge-dialog" command="close" data-close-bridge aria-label="Close session mode dialog">✕</button>
+      </header>
+
+      <div class="bridge-status-card" data-bridge-state="disconnected">
+        <span data-status-dot aria-hidden="true"></span>
+        <div>
+          <output id="bridge-status-text" aria-live="polite">Direct Browser</output>
+          <small id="bridge-status-detail">Requests run directly from this tab without session cookies on cross-origin sites.</small>
+        </div>
+      </div>
+
+      <label id="bridge-enable-row" class="bridge-toggle-row" hidden>
+        <input type="checkbox" id="bridge-enable-toggle" checked>
+        <span>Route link checks through Companion Extension</span>
+      </label>
+
+      <section id="bridge-granted-section" aria-labelledby="bridge-granted-heading" hidden>
+        <h3 id="bridge-granted-heading">Authorized target domains</h3>
+        <ul id="bridge-granted-list"></ul>
+      </section>
+
+      <details id="bridge-setup-details">
+        <summary>How to install the Companion Extension (Chrome / Edge)</summary>
+        <ol>
+          <li>Open <code>chrome://extensions</code> (or <code>edge://extensions</code>) and enable <strong>Developer mode</strong>.</li>
+          <li>Click <strong>Load unpacked</strong> and select the <code>companion-extension/</code> folder from this repository.</li>
+          <li>Reload this tab — the toolbar pill will switch to <strong>Extension Bridge Connected</strong>.</li>
+          <li>Click the extension icon to authorize target domains (staging, intranet, SSO) and manage allowed PWA origins.</li>
+        </ol>
+        <p><small>All requests stay inside your browser. Cookies and <code>Authorization</code> headers are never logged or sent to any external server.</small></p>
+      </details>
+
+      <footer>
+        <button type="button" id="bridge-recheck-btn" data-variant="secondary">Re-check connection</button>
+        <button type="button" commandfor="bridge-dialog" command="close" data-close-bridge data-variant="primary">Done</button>
       </footer>
     </section>
   </dialog>

@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Link Checker Companion</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <header>
+    <img src="icons/icon-48.png" alt="" width="24" height="24" aria-hidden="true">
+    <h1>Companion Bridge</h1>
+    <span class="badge">Local only</span>
+  </header>
+
+  <main>
+    <section id="pending-section" class="callout" hidden aria-live="polite">
+      <p><strong>Permission requested</strong></p>
+      <p id="pending-text"></p>
+      <button type="button" id="pending-grant-btn" class="primary">Authorize domain</button>
+    </section>
+
+    <section aria-labelledby="pwa-origins-heading">
+      <div class="section-head">
+        <h2 id="pwa-origins-heading">Allowed PWA Origins</h2>
+        <small>Controls who can talk to this extension.</small>
+      </div>
+
+      <label id="current-tab-toggle-row" class="toggle-row" hidden>
+        <input type="checkbox" id="current-tab-allowed">
+        <span>Allow <code id="current-tab-origin"></code></span>
+      </label>
+
+      <ul id="pwa-origins-list"></ul>
+
+      <form id="add-pwa-origin-form" class="inline-form">
+        <label for="new-pwa-origin" class="sr-only">Add PWA origin</label>
+        <input
+          type="url"
+          id="new-pwa-origin"
+          placeholder="https://links.internal.example"
+          required
+        >
+        <button type="submit">Add</button>
+      </form>
+    </section>
+
+    <section aria-labelledby="target-domains-heading">
+      <div class="section-head">
+        <h2 id="target-domains-heading">Authorized Target Domains</h2>
+        <small>Sites this bridge can fetch with your session cookies.</small>
+      </div>
+
+      <button type="button" id="authorize-tab-target-btn" class="full-btn" hidden>
+        Authorize current tab
+      </button>
+
+      <ul id="granted-origins-list"></ul>
+
+      <form id="add-target-origin-form" class="inline-form">
+        <label for="new-target-origin" class="sr-only">Authorize target origin</label>
+        <input
+          type="url"
+          id="new-target-origin"
+          placeholder="https://staging.example.com"
+          required
+        >
+        <button type="submit" class="primary">Authorize</button>
+      </form>
+    </section>
+
+    <p id="popup-feedback" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>
